@@ -166,6 +166,7 @@ describe('planRelease', () => {
         commit('fix: recognize eval annotations with whitespace before the closing bracket'),
       ],
       date: '2027-01-01',
+      repo: 'echecsjs/pgn',
     });
 
     expect(plan.version).toBe('5.0.3');
@@ -251,6 +252,7 @@ describe('planRelease', () => {
         commit('fix: recognize eval annotations with whitespace before the closing bracket (#836)'),
       ],
       date: '2027-01-01',
+      repo: 'echecsjs/pgn',
     });
 
     expect(plan.version).toBe('5.0.3');
@@ -315,13 +317,13 @@ describe('planRelease', () => {
       changelog,
       commits: [commit('fix: tolerate trailing whitespace in [%clk] comment commands')],
       date: '2027-01-01',
+      repo: 'echecsjs/buchholz',
     });
 
     expect(plan.version).toBe('5.0.3');
     expect(plan.level).toBe('patch');
-    // No compare link exists in the input, so the synthesized footer falls
-    // back to the org-shaped prefix with a `<repo>` placeholder for the
-    // release-PR polish pass to fill in.
+    // No compare link exists in the input, so the synthesized footer composes
+    // its URLs from the `repo` slug.
     expect(plan.changelogOut).toBe(
       [
         '# Changelog',
@@ -338,8 +340,8 @@ describe('planRelease', () => {
         '',
         '- `stringify()` no longer drops leading zeros in `[%clk]` fractional seconds.',
         '',
-        '[unreleased]: https://github.com/echecsjs/<repo>/compare/v5.0.3...HEAD',
-        '[5.0.3]: https://github.com/echecsjs/<repo>/compare/v5.0.2...v5.0.3',
+        '[unreleased]: https://github.com/echecsjs/buchholz/compare/v5.0.3...HEAD',
+        '[5.0.3]: https://github.com/echecsjs/buchholz/compare/v5.0.2...v5.0.3',
       ].join('\n'),
     );
   });
@@ -350,6 +352,7 @@ describe('planRelease', () => {
       changelog: '# Changelog\n',
       commits: [commit('chore: tidy eslint config'), commit('docs: fix README example')],
       date: '2027-01-01',
+      repo: 'echecsjs/pgn',
     });
 
     expect(plan).toBeNull();

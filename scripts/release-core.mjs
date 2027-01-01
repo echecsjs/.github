@@ -99,12 +99,6 @@ const UNRELEASED_HEADING_PATTERN = /^## \[unreleased\]\s*$/i;
 /** Keep a Changelog link-reference definition, e.g. `[5.0.2]: https://…`. */
 const LINK_REF_PATTERN = /^\[([^\]]+)]:\s*(\S+)\s*$/;
 
-/** Capture of the repo-specific prefix of a compare URL, e.g. `…/pgn/compare/`. */
-const COMPARE_PREFIX_PATTERN = /^(.*\/compare\/)/;
-
-/** Compare prefix for changelogs that carry no compare link to derive one from. */
-const FALLBACK_COMPARE_PREFIX = 'https://github.com/echecsjs/<repo>/compare/';
-
 /** Trailing pull-request reference on a commit subject, e.g. ` (#834)`. */
 const PR_SUFFIX_PATTERN = /\s*\(#\d+\)\s*$/;
 
@@ -193,20 +187,19 @@ const parseUnreleased = (lines) => {
  * Changelog section, splice the new `## [x.y.z] - <date>` section above the
  * first `## ` heading, and rewrite (or synthesize) the link-reference footer.
  * Generated entries are appended only when their normalized text is not
- * already covered by an `[Unreleased]` entry. The footer's compare prefix is
- * derived from the first existing `/compare/` link ref; a changelog without
- * any falls back to `https://github.com/echecsjs/<repo>/compare/` (the pure
- * function cannot know the repo name — the placeholder is resolved during the
- * release PR's human polish pass).
+ * already covered by an `[Unreleased]` entry. Every synthesized compare URL
+ * composes from `repo` as `https://github.com/${repo}/compare/…` — including
+ * the footer-less case, where the whole block is synthesized.
  *
  * @param {object} input Input.
  * @param {Commit[]} input.commits Post-barrier commits, oldest → newest.
  * @param {string} input.baseVersion Version of the previous release.
  * @param {string} input.changelog Current CHANGELOG.md text.
  * @param {string} input.date Release date, e.g. `'2027-01-01'`.
+ * @param {string} input.repo GitHub owner/name slug, e.g. `'echecsjs/pgn'`.
  * @returns {Plan | null} The plan, or null when no commit is release-worthy.
  */
-export const planRelease = ({ baseVersion, changelog, commits, date }) => {
+export const planRelease = ({ baseVersion, changelog, commits, date, repo }) => {
   const parsed = commits
     .map((commit) => ({
       commit,
@@ -295,15 +288,7 @@ export const planRelease = ({ baseVersion, changelog, commits, date }) => {
   const body = [...head, ...block, ...lines.slice(tailStart, footerStart)];
   if (body.length > 0 && body[body.length - 1] !== '') body.push('');
 
-  let prefix = null;
-  for (const { ref } of footerRefs) {
-    const match = COMPARE_PREFIX_PATTERN.exec(ref[2]);
-    if (match !== null) {
-      prefix = match[1];
-      break;
-    }
-  }
-  const comparePrefix = prefix ?? FALLBACK_COMPARE_PREFIX;
+  const comparePrefix = `https://github.com/${repo}/compare/`;
   const footer = [
     `[unreleased]: ${comparePrefix}v${version}...HEAD`,
     `[${version}]: ${comparePrefix}v${baseVersion}...v${version}`,
