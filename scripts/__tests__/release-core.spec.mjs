@@ -301,6 +301,177 @@ describe('planRelease', () => {
     );
   });
 
+  it('fixture B2 — duplicate subsections, bare bullet, prose preserved', () => {
+    const changelog = [
+      '# Changelog',
+      '',
+      '## [Unreleased]',
+      '',
+      '- bare bullet with no subsection',
+      '',
+      'Some prose line worth keeping.',
+      '',
+      '### Fixed',
+      '',
+      '- first hand-written fix',
+      '',
+      '### Fixed',
+      '',
+      '- second hand-written fix',
+      '',
+      '## [5.0.2] - 2026-12-31',
+      '',
+      '### Fixed',
+      '',
+      '- `stringify()` no longer drops leading zeros in `[%clk]` fractional seconds.',
+      '',
+      '[unreleased]: https://github.com/echecsjs/pgn/compare/v5.0.2...HEAD',
+      '[5.0.2]: https://github.com/echecsjs/pgn/compare/v5.0.1...v5.0.2',
+    ].join('\n');
+
+    const plan = planRelease({
+      baseVersion: '5.0.2',
+      changelog,
+      commits: [commit('fix: generated thing')],
+      date: '2027-01-01',
+      repo: 'echecsjs/pgn',
+    });
+
+    expect(plan.version).toBe('5.0.3');
+    expect(plan.level).toBe('patch');
+    expect(plan.section).toBe(
+      [
+        '- bare bullet with no subsection',
+        '',
+        'Some prose line worth keeping.',
+        '',
+        '### Fixed',
+        '',
+        '- first hand-written fix',
+        '',
+        '### Fixed',
+        '',
+        '- second hand-written fix',
+        '- generated thing',
+      ].join('\n'),
+    );
+    expect(plan.entries).toEqual([
+      { kind: 'unreleased', text: 'bare bullet with no subsection' },
+      { kind: 'unreleased', text: 'first hand-written fix' },
+      { kind: 'unreleased', text: 'second hand-written fix' },
+      { kind: 'generated', text: 'generated thing' },
+    ]);
+    expect(plan.changelogOut).toBe(
+      [
+        '# Changelog',
+        '',
+        '## [5.0.3] - 2027-01-01',
+        '',
+        '- bare bullet with no subsection',
+        '',
+        'Some prose line worth keeping.',
+        '',
+        '### Fixed',
+        '',
+        '- first hand-written fix',
+        '',
+        '### Fixed',
+        '',
+        '- second hand-written fix',
+        '- generated thing',
+        '',
+        '## [5.0.2] - 2026-12-31',
+        '',
+        '### Fixed',
+        '',
+        '- `stringify()` no longer drops leading zeros in `[%clk]` fractional seconds.',
+        '',
+        '[unreleased]: https://github.com/echecsjs/pgn/compare/v5.0.3...HEAD',
+        '[5.0.3]: https://github.com/echecsjs/pgn/compare/v5.0.2...v5.0.3',
+        '[5.0.2]: https://github.com/echecsjs/pgn/compare/v5.0.1...v5.0.2',
+      ].join('\n'),
+    );
+  });
+
+  it('coverage edge — short subject appended, wrapped entry still covers', () => {
+    const changelog = [
+      '# Changelog',
+      '',
+      '## [Unreleased]',
+      '',
+      '### Fixed',
+      '',
+      '- fixed clocks in evals',
+      '- recognized clock annotations with whitespace before the closing bracket,',
+      '  including line breaks in wrapped comments.',
+      '',
+      '## [5.0.2] - 2026-12-31',
+      '',
+      '### Fixed',
+      '',
+      '- `stringify()` no longer drops leading zeros in `[%clk]` fractional seconds.',
+      '',
+      '[unreleased]: https://github.com/echecsjs/pgn/compare/v5.0.2...HEAD',
+      '[5.0.2]: https://github.com/echecsjs/pgn/compare/v5.0.1...v5.0.2',
+    ].join('\n');
+
+    const plan = planRelease({
+      baseVersion: '5.0.2',
+      changelog,
+      commits: [
+        commit('fix: evals'),
+        commit('fix: recognized clock annotations with whitespace before the closing bracket (#834)'),
+      ],
+      date: '2027-01-01',
+      repo: 'echecsjs/pgn',
+    });
+
+    expect(plan.version).toBe('5.0.3');
+    expect(plan.level).toBe('patch');
+    expect(plan.section).toBe(
+      [
+        '### Fixed',
+        '',
+        '- fixed clocks in evals',
+        '- recognized clock annotations with whitespace before the closing bracket,',
+        '  including line breaks in wrapped comments.',
+        '- evals',
+      ].join('\n'),
+    );
+    expect(plan.entries).toEqual([
+      { kind: 'unreleased', text: 'fixed clocks in evals' },
+      {
+        kind: 'unreleased',
+        text: 'recognized clock annotations with whitespace before the closing bracket,\n  including line breaks in wrapped comments.',
+      },
+      { kind: 'generated', text: 'evals' },
+    ]);
+    expect(plan.changelogOut).toBe(
+      [
+        '# Changelog',
+        '',
+        '## [5.0.3] - 2027-01-01',
+        '',
+        '### Fixed',
+        '',
+        '- fixed clocks in evals',
+        '- recognized clock annotations with whitespace before the closing bracket,',
+        '  including line breaks in wrapped comments.',
+        '- evals',
+        '',
+        '## [5.0.2] - 2026-12-31',
+        '',
+        '### Fixed',
+        '',
+        '- `stringify()` no longer drops leading zeros in `[%clk]` fractional seconds.',
+        '',
+        '[unreleased]: https://github.com/echecsjs/pgn/compare/v5.0.3...HEAD',
+        '[5.0.3]: https://github.com/echecsjs/pgn/compare/v5.0.2...v5.0.3',
+        '[5.0.2]: https://github.com/echecsjs/pgn/compare/v5.0.1...v5.0.2',
+      ].join('\n'),
+    );
+  });
+
   it('fixture C — no footer: synthesizes the link-ref block', () => {
     const changelog = [
       '# Changelog',

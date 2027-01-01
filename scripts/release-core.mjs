@@ -102,9 +102,6 @@ const LINK_REF_PATTERN = /^\[([^\]]+)]:\s*(\S+)\s*$/;
 /** Trailing pull-request reference on a commit subject, e.g. ` (#834)`. */
 const PR_SUFFIX_PATTERN = /\s*\(#\d+\)\s*$/;
 
-/** Subsection heading inside a changelog section, e.g. `### Fixed`. */
-const SUBSECTION_PATTERN = /^### (.+?)\s*$/;
-
 /** Conventional-commit type → Keep a Changelog section heading. */
 const TYPE_TO_SECTION = { feat: 'Added', fix: 'Fixed', perf: 'Performance', refactor: 'Changed' };
 
@@ -113,6 +110,114 @@ const SECTION_ORDER = ['Added', 'Changed', 'Performance', 'Fixed'];
 
 /** Normalize text for the fuzzy duplicate check: lowercase, alphanumeric-only. */
 const normalizeText = (text) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/**
+ * Normalized subject length below which a commit can never be covered by a
+ * hand-written entry: short subjects would substring-match almost any prose,
+ * and a visible duplicate a human deletes in PR review is the safe bias.
+ */
+const MIN_COVER_LENGTH = 12;
+
+/**
+ * Whether a generated entry is covered by a hand-written Unreleased block:
+ * its normalized text (PR suffix stripped) must reach the length floor and be
+ * a substring of one normalized blank-line-separated block of the body.
+ *
+ * @param {string} text Generated entry text.
+ * @param {string[]} blocks Normalized blocks of the Unreleased body.
+ * @returns {boolean} Whether the entry is already covered.
+ */
+const isCovered = (text, blocks) => {
+  const normalized = normalizeText(text.replace(PR_SUFFIX_PATTERN, ''));
+  return normalized.length >= MIN_COVER_LENGTH && blocks.some((block) => block.includes(normalized));
+};
+
+/**
+ * Normalized blank-line-separated blocks of a changelog body (a block's lines
+ * are joined before normalizing, so wrapped hand-written entries still match).
+ *
+ * @param {string[]} lines Body lines.
+ * @returns {string[]} One normalized string per block.
+ */
+const coverageBlocks = (lines) => {
+  const blocks = [];
+  let current = [];
+  for (const line of lines) {
+    if (line.trim() === '') {
+      if (current.length > 0) blocks.push(current);
+      current = [];
+    } else {
+      current.push(line);
+    }
+  }
+  if (current.length > 0) blocks.push(current);
+  return blocks.map((block) => normalizeText(block.join(' ')));
+};
+
+/** Copy of the lines with leading and trailing blank lines removed. */
+const trimBlankEdges = (lines) => {
+  let start = 0;
+  let end = lines.length;
+  while (start < end && lines[start].trim() === '') start += 1;
+  while (end > start && lines[end - 1].trim() === '') end -= 1;
+  return lines.slice(start, end);
+};
+
+/**
+ * The `- `-bulleted entries of a changelog body, in document order. Wrapped
+ * continuation lines (indented) stay part of their entry's text verbatim; any
+ * other line (blank, heading, prose) ends an open entry.
+ *
+ * @param {string[]} lines Body lines.
+ * @returns {{ kind: 'unreleased', text: string }[]} Entries without the bullet.
+ */
+const unreleasedBulletEntries = (lines) => {
+  const entries = [];
+  let open = null;
+  for (const line of lines) {
+    if (line.startsWith('- ')) {
+      open = [line.slice(2)];
+      entries.push(open);
+    } else if (open !== null && line.startsWith('  ')) {
+      open.push(line);
+    } else {
+      open = null;
+    }
+  }
+  return entries.map((entry) => ({ kind: 'unreleased', text: entry.join('\n') }));
+};
+
+/**
+ * Last index of a `### <name>` heading in the lines, or -1.
+ *
+ * @param {string[]} lines Body lines.
+ * @param {string} name Subsection name, e.g. `'Fixed'`.
+ * @returns {number} Index of the last matching heading, or -1.
+ */
+const lastSubsectionAt = (lines, name) => {
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (lines[index].trimEnd() === `### ${name}`) return index;
+  }
+  return -1;
+};
+
+/**
+ * Index under the subsection heading at `headingAt` where entries append: after
+ * its last non-blank line, before any trailing blank that separates it from the
+ * next heading.
+ *
+ * @param {string[]} lines Body lines.
+ * @param {number} headingAt Index of the `### <name>` heading.
+ * @returns {number} Insertion index (may equal `lines.length`).
+ */
+const contentEndAfter = (lines, headingAt) => {
+  let end = headingAt + 1;
+  for (let index = headingAt + 1; index < lines.length; index += 1) {
+    if (lines[index].startsWith('### ') || lines[index].startsWith('## ')) break;
+    if (lines[index].trim() !== '') end = index + 1;
+  }
+  return end;
+};
 
 /**
  * Changelog entry text for a classified commit: the subject minus its
@@ -127,41 +232,6 @@ const normalizeText = (text) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
 const entryTextFor = (commit, level, match) => {
   const text = commit.subject.slice(match[0].length);
   return level === 'major' ? `**BREAKING:** ${text}` : text;
-};
-
-/**
- * Parse a `## [Unreleased]` section body: `### Name` subsections whose
- * `- `-bulleted entries may wrap over indented continuation lines.
- *
- * @param {string[]} lines Section body lines, without heading and later `## ` headings.
- * @returns {{ normalized: string, sections: { entryLines: string[][], name: string }[] }}
- *   Subsections in original order, plus the normalized blob of all entry text.
- */
-const parseUnreleased = (lines) => {
-  const sections = [];
-  let current = null;
-  let open = null;
-  for (const line of lines) {
-    const heading = SUBSECTION_PATTERN.exec(line);
-    if (heading !== null) {
-      current = { entryLines: [], name: heading[1] };
-      sections.push(current);
-      open = null;
-    } else if (current !== null) {
-      if (line.startsWith('- ')) {
-        open = [line.slice(2)];
-        current.entryLines.push(open);
-      } else if (open !== null && line.startsWith('  ')) {
-        open.push(line);
-      }
-    }
-  }
-  return {
-    normalized: normalizeText(
-      sections.flatMap(({ entryLines }) => entryLines.map((entry) => entry.join(' '))).join(' '),
-    ),
-    sections,
-  };
 };
 
 /**
@@ -186,10 +256,15 @@ const parseUnreleased = (lines) => {
  * merge any hand-written `## [Unreleased]` section into the generated Keep a
  * Changelog section, splice the new `## [x.y.z] - <date>` section above the
  * first `## ` heading, and rewrite (or synthesize) the link-reference footer.
- * Generated entries are appended only when their normalized text is not
- * already covered by an `[Unreleased]` entry. Every synthesized compare URL
- * composes from `repo` as `https://github.com/${repo}/compare/…` — including
- * the footer-less case, where the whole block is synthesized.
+ * When an `[Unreleased]` section exists, its body is kept verbatim (subsections,
+ * bullets, prose, duplicate subsection names, order) and uncovered generated
+ * entries append under the last `### <Section>` matching their type — or as a
+ * new subsection at the end of the body when none matches. A commit is covered
+ * only when its normalized subject (PR suffix stripped) reaches the length
+ * floor and is a substring of a normalized blank-line-separated body block.
+ * Every synthesized compare URL composes from `repo` as
+ * `https://github.com/${repo}/compare/…` — including the footer-less case,
+ * where the whole block is synthesized.
  *
  * @param {object} input Input.
  * @param {Commit[]} input.commits Post-barrier commits, oldest → newest.
@@ -219,10 +294,10 @@ export const planRelease = ({ baseVersion, changelog, commits, date, repo }) => 
 
   const generated = new Map();
   for (const entry of parsed) {
-    const section = entry.level === 'major' ? 'Changed' : TYPE_TO_SECTION[entry.match[1]];
-    const texts = generated.get(section) ?? [];
+    const sectionName = entry.level === 'major' ? 'Changed' : TYPE_TO_SECTION[entry.match[1]];
+    const texts = generated.get(sectionName) ?? [];
     texts.push(entryTextFor(entry.commit, entry.level, entry.match));
-    generated.set(section, texts);
+    generated.set(sectionName, texts);
   }
 
   const hadTrailingNewline = changelog.endsWith('\n');
@@ -247,36 +322,65 @@ export const planRelease = ({ baseVersion, changelog, commits, date, repo }) => 
     }
   }
 
-  const unreleased = isUnreleased
-    ? parseUnreleased(lines.slice(headingIndex + 1, sectionEnd))
-    : { normalized: '', sections: [] };
-
-  const merged = new Map(
-    unreleased.sections.map(({ name, entryLines }) => [
-      name,
-      entryLines.map((entry) => ({ kind: 'unreleased', text: entry.join('\n') })),
-    ]),
-  );
+  // Generated entries nobody hand-wrote yet, grouped by section.
+  const blocks = isUnreleased ? coverageBlocks(lines.slice(headingIndex + 1, sectionEnd)) : [];
+  const kept = new Map();
   for (const [name, texts] of generated) {
-    const target = merged.get(name) ?? [];
-    merged.set(name, target);
-    for (const text of texts) {
-      const normalized = normalizeText(text.replace(PR_SUFFIX_PATTERN, ''));
-      if (unreleased.normalized.includes(normalized)) continue;
-      target.push({ kind: 'generated', text });
-    }
-  }
-  for (const [name, entries] of merged) {
-    if (entries.length === 0) merged.delete(name);
+    const uncovered = texts.filter((text) => !isCovered(text, blocks));
+    if (uncovered.length > 0) kept.set(name, uncovered);
   }
 
-  const orderedNames = [
-    ...SECTION_ORDER.filter((name) => merged.has(name)),
-    ...[...merged.keys()].filter((name) => !SECTION_ORDER.includes(name)),
-  ];
-  const section = orderedNames
-    .map((name) => [`### ${name}`, '', ...merged.get(name).map(({ text }) => `- ${text}`)].join('\n'))
-    .join('\n\n');
+  let sectionLines;
+  let generatedEntries;
+  if (isUnreleased) {
+    // Body-preserving merge: the hand-written body stays verbatim; uncovered
+    // entries append under the last matching subsection, or as new subsections
+    // at the end of the body.
+    const bodyCore = trimBlankEdges(lines.slice(headingIndex + 1, sectionEnd));
+    const insertions = new Map();
+    const appended = [];
+    generatedEntries = [];
+    for (const [name, texts] of kept) {
+      const entryLines = texts.map((text) => `- ${text}`);
+      const headingAt = lastSubsectionAt(bodyCore, name);
+      if (headingAt === -1) {
+        appended.push([`### ${name}`, '', ...entryLines]);
+      } else {
+        const at = contentEndAfter(bodyCore, headingAt);
+        insertions.set(at, [...(insertions.get(at) ?? []), ...entryLines]);
+      }
+      generatedEntries.push(...texts.map((text) => ({ kind: 'generated', text })));
+    }
+    sectionLines = [...bodyCore];
+    for (const at of [...insertions.keys()].sort((a, b) => b - a)) {
+      sectionLines.splice(at, 0, ...insertions.get(at));
+    }
+    for (const subsection of appended) {
+      if (sectionLines.length > 0 && sectionLines[sectionLines.length - 1] !== '') {
+        sectionLines.push('');
+      }
+      sectionLines.push(...subsection);
+    }
+    generatedEntries = [
+      ...unreleasedBulletEntries(bodyCore),
+      ...generatedEntries,
+    ];
+  } else {
+    const merged = new Map(
+      [...kept].map(([name, texts]) => [name, texts.map((text) => ({ kind: 'generated', text }))]),
+    );
+    const orderedNames = [
+      ...SECTION_ORDER.filter((name) => merged.has(name)),
+      ...[...merged.keys()].filter((name) => !SECTION_ORDER.includes(name)),
+    ];
+    sectionLines = [];
+    for (const name of orderedNames) {
+      if (sectionLines.length > 0) sectionLines.push('');
+      sectionLines.push(`### ${name}`, '', ...merged.get(name).map(({ text }) => `- ${text}`));
+    }
+    generatedEntries = orderedNames.flatMap((name) => merged.get(name));
+  }
+  const section = sectionLines.join('\n');
 
   const insertAt = headingIndex === -1 ? footerStart : headingIndex;
   const block = [`## [${version}] - ${date}`, '', ...section.split('\n'), ''];
@@ -297,7 +401,7 @@ export const planRelease = ({ baseVersion, changelog, commits, date, repo }) => 
 
   return {
     changelogOut: [...body, ...footer].join('\n') + (hadTrailingNewline ? '\n' : ''),
-    entries: orderedNames.flatMap((name) => merged.get(name)),
+    entries: generatedEntries,
     level,
     section,
     version,
