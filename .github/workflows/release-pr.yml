@@ -1,0 +1,50 @@
+name: 📦 Release PR (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      dry-run:
+        description: Open the release PR, assert, then close it (no publish)
+        type: boolean
+        default: false
+      probe:
+        description: Mechanism probe — branch, PR, verify, clean up
+        type: boolean
+        default: false
+      hold:
+        description: Spike only — leave the probe PR open (next probe cleans up)
+        type: boolean
+        default: false
+
+jobs:
+  release-pr:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-pr
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: echecsjs/.github
+          ref: main
+          path: release-bot
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: 📦 Maintain release PR
+        run: >
+          node release-bot/scripts/release-pr.mjs
+          ${{ inputs.dry-run && '--dry-run' || '' }}
+          ${{ inputs.probe && '--probe' || '' }}
+          ${{ inputs.hold && '--probe-hold' || '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
