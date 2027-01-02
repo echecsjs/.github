@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
-import { classifyCommit, findReleaseBarrier, nextVersion, parseLog, planRelease } from '../release-core.mjs';
+import {
+  classifyCommit,
+  contentKeyOf,
+  decideAction,
+  findReleaseBarrier,
+  nextVersion,
+  parseLog,
+  planRelease,
+} from '../release-core.mjs';
 
 /** Build a `Commit` with a placeholder SHA; only `subject`/`body` matter here. */
 const commit = (subject, body = '') => ({ body, sha: 'test-sha', subject });
@@ -527,5 +535,175 @@ describe('planRelease', () => {
     });
 
     expect(plan).toBeNull();
+  });
+});
+
+/** Real-shaped CHANGELOG.md for the decideAction fixtures (pgn at 5.0.2). */
+const CHANGELOG = [
+  '# Changelog',
+  '',
+  '## [5.0.2] - 2026-12-31',
+  '',
+  '### Fixed',
+  '',
+  '- `stringify()` no longer drops leading zeros in `[%clk]` fractional seconds.',
+  '',
+  '[unreleased]: https://github.com/echecsjs/pgn/compare/v5.0.2...HEAD',
+  '[5.0.2]: https://github.com/echecsjs/pgn/compare/v5.0.1...v5.0.2',
+].join('\n');
+
+/**
+ * A `State` fixture: defaults describe a healthy repo at 5.0.2 with one
+ * pending fix and no open PR; overrides replace top-level fields.
+ */
+const state = (overrides = {}) => ({
+  baseVersion: '5.0.2',
+  changelog: CHANGELOG,
+  commits: [commit('fix: pending fix')],
+  date: '2027-01-01',
+  latestTagVersion: '5.0.2',
+  openPR: null,
+  repo: 'echecsjs/pgn',
+  ...overrides,
+});
+
+/** The plan `decideAction` derives for these inputs (the real `planRelease`). */
+const planOf = (input) =>
+  planRelease({
+    baseVersion: input.baseVersion,
+    changelog: input.changelog,
+    commits: input.commits,
+    date: input.date,
+    repo: input.repo,
+  });
+
+/** An open PR a human created and owns; a human PR carries no bot marker. */
+const humanPR = { botOwned: false, contentKey: '', number: 835, version: '5.0.3' };
+
+describe('decideAction', () => {
+  it("baseVersion null → 'unreleased'", () => {
+    expect(decideAction(state({ baseVersion: null }))).toEqual({ type: 'unreleased' });
+  });
+
+  it('post-merge window: nothing after the barrier → noop', () => {
+    // The release commit just merged: base and tag agree, nothing pending.
+    expect(decideAction(state({ commits: [] }))).toEqual({ type: 'noop' });
+  });
+
+  it('no release-worthy commits, open bot-owned PR → close-stale', () => {
+    // The 5.0.3 PR just shipped (that is why nothing is pending); the bot
+    // failed to close it post-merge, so the next run closes it as stale.
+    const input = state({
+      commits: [],
+      openPR: { botOwned: true, contentKey: '5.0.3:merged', number: 835, version: '5.0.3' },
+    });
+    expect(decideAction(input)).toEqual({
+      number: 835,
+      reason: 'no release-worthy commits are pending',
+      type: 'close-stale',
+    });
+  });
+
+  it('same tag mismatch, no release-worthy commits → noop', () => {
+    expect(decideAction(state({ commits: [], latestTagVersion: '5.0.1' }))).toEqual({
+      type: 'noop',
+    });
+  });
+
+  it('incomplete release: tag behind base with release-worthy commits → incomplete, not a guessed PR', () => {
+    // The 5.0.2 release commit landed but its tag never caught up (failed
+    // publish) and new fixes are pending: retry 5.0.2, never guess a PR.
+    const input = state({ latestTagVersion: '5.0.1' });
+    expect(decideAction(input)).toEqual({ type: 'incomplete', version: '5.0.2' });
+  });
+
+  it('no open PR, plan exists → open with contentKeyOf(plan)', () => {
+    const input = state({});
+    const plan = planOf(input);
+    expect(decideAction(input)).toEqual({
+      contentKey: contentKeyOf(plan),
+      plan,
+      type: 'open',
+    });
+  });
+
+  it('bot-owned PR, same version, same contentKey → noop', () => {
+    const plan = planOf(state({}));
+    const input = state({
+      openPR: { botOwned: true, contentKey: contentKeyOf(plan), number: 835, version: plan.version },
+    });
+    expect(decideAction(input)).toEqual({ type: 'noop' });
+  });
+
+  it('bot-owned PR, same version, different contentKey → update', () => {
+    const plan = planOf(state({}));
+    const input = state({
+      openPR: {
+        botOwned: true,
+        contentKey: `${plan.version}:stale`,
+        number: 835,
+        version: plan.version,
+      },
+    });
+    expect(decideAction(input)).toEqual({
+      contentKey: contentKeyOf(plan),
+      number: 835,
+      plan,
+      type: 'update',
+    });
+  });
+
+  it('bot-owned PR, plan version differs → reopen', () => {
+    // A feat landed after the patch PR was opened: escalate to a fresh 5.1.0.
+    const input = state({
+      commits: [commit('feat: add Koya tie-break')],
+      openPR: { botOwned: true, contentKey: '5.0.3:older', number: 835, version: '5.0.3' },
+    });
+    const plan = planOf(input);
+    expect(plan.version).toBe('5.1.0');
+    expect(decideAction(input)).toEqual({
+      closeNumber: 835,
+      contentKey: contentKeyOf(plan),
+      plan,
+      type: 'reopen',
+    });
+  });
+
+  it('human-owned branch with new commits → defer with comment', () => {
+    // The orchestrator turns `defer` into a comment listing `newCommits`; a
+    // human's PR is never force-updated. Non-release commits are not listed.
+    const input = state({
+      commits: [commit('chore: tidy eslint config'), commit('fix: pending fix')],
+      openPR: humanPR,
+    });
+    expect(decideAction(input)).toEqual({
+      newCommits: [commit('fix: pending fix')],
+      number: 835,
+      type: 'defer',
+    });
+  });
+
+  it('human-owned PR, nothing new → noop', () => {
+    expect(decideAction(state({ commits: [], openPR: humanPR }))).toEqual({ type: 'noop' });
+  });
+});
+
+describe('contentKeyOf', () => {
+  it("is `version + ':' + djb2 hex hash of the section`", () => {
+    // djb2 (`hash = hash * 33 + c`, folded into 32-bit unsigned space) of
+    // '### Fixed\n\n- fix a' is 9a7e42c7 — computed independently of the
+    // implementation to pin the algorithm.
+    expect(contentKeyOf({ section: '### Fixed\n\n- fix a', version: '5.0.3' })).toBe(
+      '5.0.3:9a7e42c7',
+    );
+  });
+
+  it('same plan → same key; changed section or version → different key', () => {
+    const plan = planOf(state({}));
+    expect(contentKeyOf(plan)).toBe(contentKeyOf(plan));
+    expect(contentKeyOf({ ...plan, section: `${plan.section}\n- one more fix` })).not.toBe(
+      contentKeyOf(plan),
+    );
+    expect(contentKeyOf({ ...plan, version: '5.1.0' })).not.toBe(contentKeyOf(plan));
   });
 });

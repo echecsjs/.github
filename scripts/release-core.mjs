@@ -407,3 +407,165 @@ export const planRelease = ({ baseVersion, changelog, commits, date, repo }) => 
     version,
   };
 };
+
+/**
+ * djb2 string hash (Bernstein's `hash = hash * 33 + c`) folded into 32-bit
+ * unsigned space, rendered as lowercase hex. Deterministic across runs and
+ * platforms.
+ *
+ * @param {string} text Text to hash.
+ * @returns {string} Lowercase hex digest.
+ */
+const djb2Hex = (text) => {
+  let hash = 5381;
+  for (let index = 0; index < text.length; index += 1) {
+    hash = (Math.imul(hash, 33) + text.charCodeAt(index)) >>> 0;
+  }
+  return hash.toString(16);
+};
+
+/**
+ * Stable key identifying a plan's content, embedded in the PR body: the
+ * version plus a djb2 hex hash of the changelog section. Same inputs → same
+ * key; any section edit or version change → a different key, which is what
+ * makes the `update` decision reliable.
+ *
+ * @param {Plan} plan Release plan.
+ * @returns {string} Content key, e.g. `'5.0.3:9a7e42c7'`.
+ */
+export const contentKeyOf = (plan) => `${plan.version}:${djb2Hex(plan.section)}`;
+
+/**
+ * An open release pull request the orchestrator tracks.
+ *
+ * @typedef {object} OpenPR
+ * @property {boolean} botOwned Whether the bot created the PR's branch and commit.
+ * @property {string} contentKey Content key the bot embedded in the PR body
+ *   (empty for a human-made PR, which carries no bot marker).
+ * @property {number} number PR number.
+ * @property {string} version Version the PR proposes, e.g. `'5.0.3'`.
+ */
+
+/**
+ * Everything the decision needs about the repository and its open PR.
+ *
+ * @typedef {object} State
+ * @property {string | null} baseVersion Version of the previous release (the
+ *   release-barrier commit), or null when the repo has never released.
+ * @property {string} changelog Current CHANGELOG.md text.
+ * @property {Commit[]} commits Post-barrier commits, oldest → newest.
+ * @property {string} date Release date, e.g. `'2027-01-01'`.
+ * @property {string | null} latestTagVersion Version of the newest `v*` tag,
+ *   or null when no tag exists.
+ * @property {OpenPR | null} openPR The open release PR, or null.
+ * @property {string} repo GitHub owner/name slug, e.g. `'echecsjs/pgn'`.
+ */
+
+/**
+ * The next thing the orchestrator should do — one of eight variants:
+ *
+ * - `{ type: 'noop' }` — nothing to do (post-merge window, or the open
+ *   bot-owned PR already carries exactly this content).
+ * - `{ type: 'unreleased' }` — the repo never released; maintain the
+ *   `[Unreleased]` section instead of a versioned PR.
+ * - `{ type: 'incomplete', version }` — a release commit landed but its tag
+ *   is missing or behind; retry publishing `version`.
+ * - `{ type: 'open', plan, contentKey }` — open a fresh release PR.
+ * - `{ type: 'update', number, plan, contentKey }` — update the bot-owned PR
+ *   in place (same version, changed content).
+ * - `{ type: 'reopen', closeNumber, plan, contentKey }` — close the bot-owned
+ *   PR and open a fresh one (the plan's version moved).
+ * - `{ type: 'close-stale', number, reason }` — close a bot-owned PR whose
+ *   release has no pending basis.
+ * - `{ type: 'defer', number, newCommits }` — a human owns the open PR; the
+ *   orchestrator comments listing `newCommits` instead of force-updating.
+ *
+ * @typedef {{ type: 'noop' }
+ *   | { type: 'unreleased' }
+ *   | { type: 'incomplete', version: string }
+ *   | { type: 'open', plan: Plan, contentKey: string }
+ *   | { type: 'update', number: number, plan: Plan, contentKey: string }
+ *   | { type: 'reopen', closeNumber: number, plan: Plan, contentKey: string }
+ *   | { type: 'close-stale', number: number, reason: string }
+ *   | { type: 'defer', number: number, newCommits: Commit[] }
+ * } Action
+ */
+
+/** Comment the orchestrator posts when closing a stale bot-owned PR. */
+const CLOSE_STALE_REASON = 'no release-worthy commits are pending';
+
+/**
+ * Decide the next action for the release bot from the repository state. A
+ * pure function composing `planRelease` with the tag and PR state; the
+ * decision table, in evaluation order:
+ *
+ * 1. `baseVersion` null → `unreleased` (the repo never released).
+ * 2. No release-worthy commits → the post-merge window: `close-stale` for a
+ *    bot-owned PR left open, else `noop`.
+ * 3. Tag behind the release commit while release-worthy work is pending →
+ *    `incomplete` (a publish failed; never guess a PR on top of it).
+ * 4. Human-owned open PR → `defer` with the pending release-worthy commits
+ *    (never force-update a human's branch), or `noop` when nothing is new.
+ * 5. Bot-owned PR whose version differs from the plan → `reopen`.
+ * 6. Bot-owned PR, same version: same contentKey → `noop`, else `update`.
+ * 7. No open PR → `open`.
+ *
+ * @param {State} state Repository and PR state.
+ * @returns {Action} The action the orchestrator should perform.
+ */
+export const decideAction = (state) => {
+  if (state.baseVersion === null) return { type: 'unreleased' };
+
+  const plan = planRelease({
+    baseVersion: state.baseVersion,
+    changelog: state.changelog,
+    commits: state.commits,
+    date: state.date,
+    repo: state.repo,
+  });
+
+  // Nothing release-worthy pending: the post-merge window. A bot-owned PR
+  // still open is stale and gets closed; a human-owned PR is left alone.
+  if (plan === null) {
+    if (state.openPR !== null && state.openPR.botOwned) {
+      return { number: state.openPR.number, reason: CLOSE_STALE_REASON, type: 'close-stale' };
+    }
+    return { type: 'noop' };
+  }
+
+  // The release commit landed but the tag never caught up: a publish failed.
+  // Retrying that version always precedes opening or updating any PR.
+  if (state.latestTagVersion !== state.baseVersion) {
+    return { type: 'incomplete', version: state.baseVersion };
+  }
+
+  // A human owns the open PR: never force-update it. The orchestrator
+  // comments listing the pending release-worthy commits and waits.
+  if (state.openPR !== null && !state.openPR.botOwned) {
+    return {
+      newCommits: state.commits.filter((pending) => classifyCommit(pending) !== null),
+      number: state.openPR.number,
+      type: 'defer',
+    };
+  }
+
+  // The plan's version moved past the bot-owned PR's (e.g. a feat landed
+  // after a patch PR was opened): escalate by reopening at the new version.
+  const contentKey = contentKeyOf(plan);
+  if (state.openPR !== null && state.openPR.version !== plan.version) {
+    return { closeNumber: state.openPR.number, contentKey, plan, type: 'reopen' };
+  }
+
+  // Bot-owned PR already carrying exactly this content: nothing to do.
+  if (state.openPR !== null && state.openPR.contentKey === contentKey) {
+    return { type: 'noop' };
+  }
+
+  // Bot-owned PR, same version, changed content: update it in place.
+  if (state.openPR !== null) {
+    return { contentKey, number: state.openPR.number, plan, type: 'update' };
+  }
+
+  // No open PR: open one.
+  return { contentKey, plan, type: 'open' };
+};
