@@ -23,6 +23,9 @@ const BASE_BRANCH = 'main';
 /** Git author name GitHub stamps on commits the bot creates through the API. */
 const BOT_AUTHOR = 'github-actions[bot]';
 
+/** Committer names GitHub stamps on those same commits. */
+const BOT_COMMITTERS = new Set([BOT_AUTHOR, 'GitHub']);
+
 /** GitHub login the bot's comments are posted as. */
 const BOT_LOGIN = 'github-actions[bot]';
 
@@ -52,8 +55,9 @@ in the current directory (GitHub Actions: GH_TOKEN, GITHUB_REPOSITORY, full
 clone with tags). Exits 0 on every decided action and non-zero only when a git
 or GitHub API command fails.
 
-  --dry-run     perform the action, print the head commit's verification
-                payload, then close the PR and delete the branch
+  --dry-run     open a new release PR, print the head commit's verification
+                payload, then close the PR and delete the branch; anything that
+                would touch an existing PR or branch is only printed
   --probe       mechanism probe: one Git Data API commit on probe/api-signing
                 and a PR for it, print its verification payload, then clean up
   --probe-hold  with --probe only (spike): leave the probe PR and branch open
@@ -199,34 +203,61 @@ const versionOf = (pull) => {
 const contentKeyIn = (body) => [...body.matchAll(MARKER_PATTERN)].at(-1)?.[1] ?? '';
 
 /**
- * The open `release/*` and `probe/*` pull requests.
+ * The open pull requests from a `<prefix>` branch of this repository into the
+ * base branch. Anything else (forks above all, whose authors control the commit
+ * metadata) is invisible to the bot.
  *
  * @param {string} repo Repository slug.
+ * @param {string} prefix Head branch prefix, `'release/'` or `'probe/'`.
  * @returns {object[]} Pull requests as returned by the pulls API.
  */
-const listOpenPRs = (repo) => {
+const listOpenPRs = (repo, prefix) => {
   const pulls = api(`repos/${repo}/pulls?state=open&per_page=100`, { paginate: true });
-  return pulls.filter((pull) => /^(release|probe)\//.test(pull.head.ref));
+  return pulls.filter(
+    (pull) =>
+      pull.head.ref.startsWith(prefix) &&
+      pull.head.repo?.full_name.toLowerCase() === repo.toLowerCase() &&
+      pull.base.ref === BASE_BRANCH,
+  );
 };
 
 /**
- * The open `release/*` or `probe/*` pull request the bot tracks: the oldest
- * when several are open (a reopen that failed midway leaves two, and closing
- * the older one is always the state machine's next step). `botOwned` is true
- * when the branch tip's git author is the bot.
+ * A commit as returned by the commits API.
+ *
+ * @param {string} repo Repository slug.
+ * @param {string} sha Commit SHA.
+ * @returns {object} Commit.
+ */
+const getCommit = (repo, sha) => api(`repos/${repo}/commits/${sha}`);
+
+/**
+ * Whether the bot created this commit. The author alone proves nothing (amend
+ * and rebase keep it), so the committer must match too and GitHub must have
+ * verified the signature. Anything missing means no.
+ *
+ * @param {object} response Commit as returned by the commits API.
+ * @returns {boolean} Whether the commit is the bot's.
+ */
+const isBotCommit = ({ commit }) =>
+  commit.author?.name === BOT_AUTHOR &&
+  BOT_COMMITTERS.has(commit.committer?.name) &&
+  commit.verification?.verified === true;
+
+/**
+ * The open `release/*` pull request the bot tracks: the oldest when several are
+ * open. `botOwned` is true when the branch tip is the bot's own commit.
  *
  * @param {string} repo Repository slug.
  * @returns {object | null} `{ botOwned, contentKey, number, ref, version }`, or null.
  */
 const findOpenPR = (repo) => {
-  const tracked = listOpenPRs(repo);
+  const tracked = listOpenPRs(repo, 'release/');
   if (tracked.length === 0) return null;
   const pull = tracked.reduce((oldest, current) =>
     current.number < oldest.number ? current : oldest,
   );
-  const tip = api(`repos/${repo}/commits/${pull.head.sha}`);
   return {
-    botOwned: tip.commit.author?.name === BOT_AUTHOR,
+    botOwned: isBotCommit(getCommit(repo, pull.head.sha)),
     contentKey: contentKeyIn(pull.body ?? ''),
     number: pull.number,
     ref: pull.head.ref,
@@ -366,42 +397,65 @@ const createCommit = (repo, files, message) => {
 };
 
 /**
- * Refuse to move a branch whose tip was not authored by the bot — the
- * orchestrator never force-updates a human's commits, whatever the state
- * machine saw a moment ago.
+ * The SHA `refs/heads/<branch>` points at, or null when the branch is absent.
  *
  * @param {string} repo Repository slug.
  * @param {string} branch Branch name.
- * @param {string} sha Current tip SHA.
+ * @returns {string | null} Tip SHA.
  */
-const assertBotTip = (repo, branch, sha) => {
-  const author = api(`repos/${repo}/commits/${sha}`).commit.author?.name ?? 'unknown';
-  if (author !== BOT_AUTHOR) {
-    throw new Error(
-      `refs/heads/${branch} tip ${shortSha(sha)} was authored by ${author}, not the bot — refusing to force-update it`,
-    );
-  }
+const findRef = (repo, branch) =>
+  api(`repos/${repo}/git/matching-refs/heads/${branch}`).find(
+    (entry) => entry.ref === `refs/heads/${branch}`,
+  )?.object.sha ?? null;
+
+/**
+ * Whether a branch the bot is about to write has a tip that is not its own,
+ * saying so loudly when it does. Checked before anything is written.
+ *
+ * @param {string} repo Repository slug.
+ * @param {string} branch Branch name.
+ * @returns {boolean} Whether the run must leave the branch alone.
+ */
+const isBlocked = (repo, branch) => {
+  const tip = findRef(repo, branch);
+  if (tip === null || isBotCommit(getCommit(repo, tip))) return false;
+  summary(
+    `⚠️ BLOCKED — refs/heads/${branch} tip ${shortSha(tip)} is not a bot commit; nothing was written. Rename or delete the branch to let the release bot continue.`,
+  );
+  return true;
 };
+
+/**
+ * Create `refs/heads/<branch>` at `sha`; fails when the branch already exists.
+ *
+ * @param {string} repo Repository slug.
+ * @param {string} branch Branch name.
+ * @param {string} sha Commit to point at.
+ */
+const createRef = (repo, branch, sha) =>
+  api(`repos/${repo}/git/refs`, { body: { ref: `refs/heads/${branch}`, sha }, method: 'POST' });
 
 /**
  * Point `refs/heads/<branch>` at `sha`: create the ref, or force-move it when
  * it already exists and its tip is the bot's own commit (a leftover from a
- * closed PR or a previous probe).
+ * closed PR or a previous probe). The tip is checked again here in case someone
+ * pushed since `isBlocked`.
  *
  * @param {string} repo Repository slug.
  * @param {string} branch Branch name.
  * @param {string} sha Commit to point at.
  */
 const upsertRef = (repo, branch, sha) => {
-  const ref = `refs/heads/${branch}`;
-  const existing = api(`repos/${repo}/git/matching-refs/heads/${branch}`).find(
-    (entry) => entry.ref === ref,
-  );
-  if (existing === undefined) {
-    api(`repos/${repo}/git/refs`, { body: { ref, sha }, method: 'POST' });
+  const tip = findRef(repo, branch);
+  if (tip === null) {
+    createRef(repo, branch, sha);
     return;
   }
-  assertBotTip(repo, branch, existing.object.sha);
+  if (!isBotCommit(getCommit(repo, tip))) {
+    throw new Error(
+      `refs/heads/${branch} tip ${shortSha(tip)} is not a bot commit — refusing to force-update it`,
+    );
+  }
   api(`repos/${repo}/git/refs/heads/${branch}`, { body: { force: true, sha }, method: 'PATCH' });
 };
 
@@ -439,13 +493,23 @@ const commentPR = (repo, number, body) =>
   api(`repos/${repo}/issues/${number}/comments`, { body: { body }, method: 'POST' });
 
 /**
- * Delete a branch ref.
+ * Delete a branch this run wrote, but only while it still points at the commit
+ * this run created; otherwise leave it and say so.
  *
  * @param {string} repo Repository slug.
  * @param {string} branch Branch name.
+ * @param {string} sha Commit this run created.
  */
-const deleteRef = (repo, branch) =>
+const deleteOwnRef = (repo, branch, sha) => {
+  const tip = findRef(repo, branch);
+  if (tip !== sha) {
+    const found = tip === null ? 'it is already gone' : `it moved to ${shortSha(tip)}`;
+    summary(`left refs/heads/${branch} alone: ${found} (this run created ${shortSha(sha)})`);
+    return;
+  }
   api(`repos/${repo}/git/refs/heads/${branch}`, { method: 'DELETE' });
+  summary(`deleted refs/heads/${branch}`);
+};
 
 /**
  * Body of a release PR: the changelog section in output order, the content
@@ -459,20 +523,21 @@ const renderBody = (plan, contentKey) =>
   [plan.section, '', `<!-- release-bot:${contentKey} -->`, '', MERGE_NOTE].join('\n');
 
 /**
- * Cut a release: create its commit and move `release/<version>` to it.
+ * Cut a release: create its commit and point `release/<version>` at it.
  *
  * @param {object} state Gathered state.
  * @param {object} plan Release plan.
+ * @param {Function} [writeRef] `upsertRef`, or `createRef` to never move a ref.
  * @returns {{ branch: string, sha: string }} Branch name and commit SHA.
  */
-const cutRelease = (state, plan) => {
+const cutRelease = (state, plan, writeRef = upsertRef) => {
   const branch = `release/${plan.version}`;
   const sha = createCommit(
     state.repo,
     releaseFiles(state, plan),
     releaseSubject(state, plan.version),
   );
-  upsertRef(state.repo, branch, sha);
+  writeRef(state.repo, branch, sha);
   return { branch, sha };
 };
 
@@ -484,22 +549,48 @@ const cutRelease = (state, plan) => {
  * @param {string} sha Commit SHA.
  */
 const printVerification = (repo, sha) => {
-  const verification = api(`repos/${repo}/commits/${sha}`).commit.verification;
+  const { verification } = getCommit(repo, sha).commit;
   summary(`head ${sha} verification: ${JSON.stringify(verification)}`);
 };
 
 /**
- * Dry-run cleanup: print the head commit's verification payload, then close
- * the PR and delete the branch. Nothing is ever published.
+ * Cleanup of a dry run or probe: close the PR, if one was opened, and delete
+ * the branch. Nothing is ever published.
  *
  * @param {string} repo Repository slug.
- * @param {object} pr `{ branch, number, sha }` of the PR to tear down.
+ * @param {object} pr `{ branch, number, sha }`; `number` may be undefined.
  */
 const tearDown = (repo, { branch, number, sha }) => {
-  printVerification(repo, sha);
-  closePR(repo, number);
-  deleteRef(repo, branch);
-  summary(`closed PR #${number} and deleted refs/heads/${branch}`);
+  try {
+    if (number !== undefined) {
+      closePR(repo, number);
+      summary(`closed PR #${number}`);
+    }
+  } finally {
+    deleteOwnRef(repo, branch, sha);
+  }
+};
+
+/**
+ * Run `work`, then `cleanup` whether or not it succeeded. A cleanup failure
+ * never replaces the error `work` threw.
+ *
+ * @param {Function} work Steps that may throw.
+ * @param {Function} cleanup Teardown.
+ */
+const withCleanup = (work, cleanup) => {
+  let succeeded = false;
+  try {
+    work();
+    succeeded = true;
+  } finally {
+    try {
+      cleanup();
+    } catch (error) {
+      if (succeeded) throw error;
+      summary(`cleanup failed too: ${error.message}`);
+    }
+  }
 };
 
 /**
@@ -513,9 +604,9 @@ const tearDown = (repo, { branch, number, sha }) => {
  * touching release state.
  *
  * @param {string} repo Repository slug.
- * @param {boolean} hold Whether to leave the PR and branch open.
+ * @param {object} flags `{ dryRun, probeHold }`.
  */
-const runProbe = (repo, hold) => {
+const runProbe = (repo, { dryRun, probeHold }) => {
   const body = [
     'Mechanism probe for the release bot: its commit was created through the Git Data API with no author or committer fields, so GitHub signs it (**Verified**).',
     '',
@@ -523,29 +614,36 @@ const runProbe = (repo, hold) => {
     '',
     '<!-- release-bot:probe -->',
   ].join('\n');
-  const held = listOpenPRs(repo).find((pull) => pull.head.ref === PROBE_BRANCH);
+  if (isBlocked(repo, PROBE_BRANCH)) return;
+  const held = listOpenPRs(repo, 'probe/').find((pull) => pull.head.ref === PROBE_BRANCH);
+  if (dryRun && (held !== undefined || findRef(repo, PROBE_BRANCH) !== null)) {
+    summary(
+      `dry-run: would force-update the existing refs/heads/${PROBE_BRANCH} and its probe PR; nothing was written`,
+    );
+    return;
+  }
   const content = `release-bot probe ${new Date().toISOString()}\n`;
   const sha = createCommit(repo, [{ content, path: PROBE_PATH }], PROBE_SUBJECT);
-  upsertRef(repo, PROBE_BRANCH, sha);
+  const writeRef = dryRun ? createRef : upsertRef;
+  writeRef(repo, PROBE_BRANCH, sha);
   // A probe PR left open by `--probe-hold` is reused: GitHub refuses a second
   // PR for the same branch.
-  const number =
-    held === undefined
-      ? openPR(repo, { body, head: PROBE_BRANCH, title: PROBE_TITLE })
-      : held.number;
-  summary(
-    `${held === undefined ? 'opened' : 'updated'} probe PR #${number} from ${PROBE_BRANCH} (head ${sha})`,
-  );
-  printVerification(repo, sha);
-  if (hold) {
+  let number = held?.number;
+  const publish = () => {
+    number ??= openPR(repo, { body, head: PROBE_BRANCH, title: PROBE_TITLE });
+    summary(
+      `${held === undefined ? 'opened' : 'updated'} probe PR #${number} from ${PROBE_BRANCH} (head ${sha})`,
+    );
+    printVerification(repo, sha);
+  };
+  if (probeHold) {
+    publish();
     summary(
       `probe held: PR #${number} left open for run approval; next unheld probe will update and clean up`,
     );
     return;
   }
-  closePR(repo, number);
-  deleteRef(repo, PROBE_BRANCH);
-  summary(`closed PR #${number} and deleted refs/heads/${PROBE_BRANCH}`);
+  withCleanup(publish, () => tearDown(repo, { branch: PROBE_BRANCH, number, sha }));
 };
 
 /**
@@ -635,30 +733,63 @@ const maintainDeferComment = (repo, number, body) => {
 };
 
 /**
+ * What a dry run only describes: every write that would touch a PR or branch
+ * the run did not create.
+ *
+ * @param {object} action Action from `decideAction`.
+ * @returns {string} Description.
+ */
+const describeWrites = (action) => {
+  switch (action.type) {
+    case 'open':
+      return `force-update the existing refs/heads/release/${action.plan.version} and open a PR`;
+    case 'update':
+      return `force-update refs/heads/release/${action.plan.version}, then edit and comment on PR #${action.number}`;
+    case 'reopen':
+      return `push refs/heads/release/${action.plan.version}, close PR #${action.closeNumber} and open its replacement`;
+    case 'close-stale':
+      return `comment on and close PR #${action.number}`;
+    default:
+      return `post or update the defer comment on PR #${action.number}`;
+  }
+};
+
+/**
  * Execute a decided action; the decision line has already been printed.
  *
  * @param {object} action Action from `decideAction`.
  * @param {object} state Gathered state.
- * @param {boolean} dryRun Whether to tear down what was created.
+ * @param {boolean} dryRun Whether to write only what the run can tear down.
  */
 const execute = (action, state, dryRun) => {
   const { repo } = state;
+  // `noop`, `unreleased` and `incomplete` are print-only decisions: their line
+  // (the loud warning included) has already been printed.
+  if (['noop', 'unreleased', 'incomplete'].includes(action.type)) return;
+  if (action.plan !== undefined && isBlocked(repo, `release/${action.plan.version}`)) return;
+  // Only an `open` onto an absent branch creates everything it touches.
+  if (
+    dryRun &&
+    (action.type !== 'open' || findRef(repo, `release/${action.plan.version}`) !== null)
+  ) {
+    summary(`dry-run: would ${describeWrites(action)}; nothing was written`);
+    return;
+  }
   switch (action.type) {
-    // `noop`, `unreleased` and `incomplete` are print-only decisions: their
-    // line (the loud warning included) has already been printed.
-    case 'noop':
-    case 'unreleased':
-    case 'incomplete':
-      return;
     case 'open': {
-      const { branch, sha } = cutRelease(state, action.plan);
-      const number = openPR(repo, {
-        body: renderBody(action.plan, action.contentKey),
-        head: branch,
-        title: releaseSubject(state, action.plan.version),
-      });
-      summary(`opened PR #${number} from ${branch} (head ${sha})`);
-      if (dryRun) tearDown(repo, { branch, number, sha });
+      const { branch, sha } = cutRelease(state, action.plan, dryRun ? createRef : upsertRef);
+      let number;
+      const publish = () => {
+        number = openPR(repo, {
+          body: renderBody(action.plan, action.contentKey),
+          head: branch,
+          title: releaseSubject(state, action.plan.version),
+        });
+        summary(`opened PR #${number} from ${branch} (head ${sha})`);
+        if (dryRun) printVerification(repo, sha);
+      };
+      if (dryRun) withCleanup(publish, () => tearDown(repo, { branch, number, sha }));
+      else publish();
       return;
     }
     case 'update': {
@@ -673,7 +804,6 @@ const execute = (action, state, dryRun) => {
         `Updated with the latest release-worthy changes on \`${BASE_BRANCH}\` (content key \`${action.contentKey}\`, head ${shortSha(sha)}).`,
       );
       summary(`updated PR #${action.number} from ${branch} (head ${sha})`);
-      if (dryRun) tearDown(repo, { branch, number: action.number, sha });
       return;
     }
     case 'reopen': {
@@ -694,7 +824,6 @@ const execute = (action, state, dryRun) => {
       summary(
         `closed PR #${action.closeNumber}, opened PR #${number} from ${branch} (head ${sha})`,
       );
-      if (dryRun) tearDown(repo, { branch, number, sha });
       return;
     }
     case 'close-stale': {
@@ -721,6 +850,19 @@ const execute = (action, state, dryRun) => {
 };
 
 /**
+ * Failed-publish probe for runs with nothing to release: when the tag lags the
+ * release commit, ask the 🚀 Release workflow what happened.
+ *
+ * @param {object} state Gathered state.
+ * @returns {{ published: boolean | null, detail: string } | null} Outcome, or
+ *   null when the tag is current.
+ */
+const laggingPublish = (state) =>
+  state.latestTagVersion !== state.baseVersion && state.baseSha !== null
+    ? publishOutcome(state.repo, state.baseSha)
+    : null;
+
+/**
  * The decision line printed before any side effect.
  *
  * @param {object} action Action from `decideAction`.
@@ -731,16 +873,12 @@ const describeAction = (action, state) => {
   const facts = describeState(state);
   switch (action.type) {
     case 'noop': {
-      // Failed-publish probe: the tag lags the release commit although
-      // nothing is pending — say so loudly instead of a silent no-op.
-      if (state.latestTagVersion !== state.baseVersion && state.baseSha !== null) {
-        const outcome = publishOutcome(state.repo, state.baseSha);
-        if (outcome.published === false) {
-          return `noop — ${incompleteWarning(state.baseVersion)} (${outcome.detail})`;
-        }
-        if (outcome.published === null) {
-          return `noop — nothing to do (${outcome.detail}; ${facts})`;
-        }
+      const outcome = laggingPublish(state);
+      if (outcome?.published === false) {
+        return `noop — ${incompleteWarning(state.baseVersion)} (${outcome.detail})`;
+      }
+      if (outcome?.published === null) {
+        return `noop — nothing to do (${outcome.detail}; ${facts})`;
       }
       return `noop — nothing to do (${facts})`;
     }
@@ -754,8 +892,14 @@ const describeAction = (action, state) => {
       return `${action.type} — ${releaseSubject(state, action.plan.version)} on PR #${action.number} (${action.plan.level}; content ${action.contentKey}; ${facts})`;
     case 'reopen':
       return `${action.type} — close PR #${action.closeNumber}, open ${releaseSubject(state, action.plan.version)} (${action.plan.level}; ${facts})`;
-    case 'close-stale':
-      return `${action.type} — PR #${action.number}: ${action.reason} (${facts})`;
+    case 'close-stale': {
+      const outcome = laggingPublish(state);
+      const warning =
+        outcome?.published === false
+          ? `${incompleteWarning(state.baseVersion)} (${outcome.detail}) `
+          : '';
+      return `${action.type} — ${warning}PR #${action.number}: ${action.reason} (${facts})`;
+    }
     case 'defer':
       return `${action.type} — PR #${action.number} has a non-bot tip; commenting with ${action.newCommits.length} release-worthy commit(s) (${facts})`;
     default:
@@ -805,7 +949,7 @@ const main = (argv) => {
       ? `; held open (--probe-hold): the PR and branch stay for run approval`
       : ', then cleaning up';
     summary(`probe — creating one API commit on ${PROBE_BRANCH} in ${repo}${outcome}`);
-    runProbe(repo, flags.probeHold);
+    runProbe(repo, flags);
     return 0;
   }
   const state = gatherState();
