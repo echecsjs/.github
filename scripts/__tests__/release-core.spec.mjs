@@ -5,9 +5,12 @@ import {
   contentKeyOf,
   decideAction,
   findReleaseBarrier,
+  incompleteNotice,
   nextVersion,
   parseLog,
   planRelease,
+  releaseRunOutcome,
+  releaseVersionOf,
 } from '../release-core.mjs';
 
 /** Build a `Commit` with a placeholder SHA; only `subject`/`body` matter here. */
@@ -147,14 +150,14 @@ describe('parseLog', () => {
 });
 
 describe('findReleaseBarrier', () => {
-  it('returns version and index of the release commit ending the array', () => {
+  it('returns the index of the release commit ending the array', () => {
     const commits = [
       commit('feat: add Koya tie-break'),
       commit('fix: correct Buchholz tie-break'),
       commit('release: @echecs/pgn@5.0.2 (#835)'),
     ];
 
-    expect(findReleaseBarrier(commits)).toEqual({ index: 2, version: '5.0.2' });
+    expect(findReleaseBarrier(commits)).toEqual({ index: 2 });
   });
 
   it('returns null when no commit is a release', () => {
@@ -170,7 +173,7 @@ describe('findReleaseBarrier', () => {
       commit('release: @echecs/pgn@5.0.2 (#835)'),
     ];
 
-    expect(findReleaseBarrier(commits)).toEqual({ index: 2, version: '5.0.2' });
+    expect(findReleaseBarrier(commits)).toEqual({ index: 2 });
   });
 });
 
@@ -884,5 +887,108 @@ describe('contentKeyOf', () => {
       contentKeyOf(plan),
     );
     expect(contentKeyOf({ ...plan, version: '5.1.0' })).not.toBe(contentKeyOf(plan));
+  });
+});
+
+describe('planRelease on prettier-formatted changelogs', () => {
+  it.each([
+    ['add __tests__ folder', 'add `__tests__` folder'],
+    ['lint src/__tests__/index.spec.ts', 'lint `src/__tests__/index.spec.ts`'],
+    ['call __init__() first, not __main__.', 'call `__init__()` first, not `__main__`.'],
+    ['ignore (__mocks__) here', 'ignore (`__mocks__`) here'],
+    ['keep `__tests__` and `a __b__ c` as is', 'keep `__tests__` and `a __b__ c` as is'],
+    ['leave snake_case__name alone', 'leave snake_case__name alone'],
+  ])('backticks dunder tokens: %j', (subject, entry) => {
+    const plan = planFor(['# Changelog', ''], [commit(`fix: ${subject}`)]);
+    expect(plan.section).toBe(`### Fixed\n\n- ${entry}`);
+  });
+
+  it('reads footer definitions wrapped onto two lines', () => {
+    const wrapped = [
+      '[unreleased]:',
+      '  https://github.com/echecsjs/pgn/compare/v5.0.2...HEAD',
+      '[5.0.2]:',
+      '  https://github.com/echecsjs/pgn/compare/v5.0.1...v5.0.2',
+    ];
+    const plan = planFor(
+      ['# Changelog', '', '## [5.0.2] - 2026-12-31', '', '- x', '', ...wrapped],
+      [commit('fix: mend thing')],
+    );
+    expect(plan.changelogOut.split('## [5.0.2] - 2026-12-31\n\n- x\n\n')[1]).toBe(
+      [
+        '[unreleased]: https://github.com/echecsjs/pgn/compare/v5.0.3...HEAD',
+        '[5.0.3]: https://github.com/echecsjs/pgn/compare/v5.0.2...v5.0.3',
+        ...wrapped.slice(2),
+      ].join('\n'),
+    );
+  });
+
+  it.each([
+    ['spaced', ['## [Unreleased]', '']],
+    ['adjacent', ['## [Unreleased]']],
+  ])('keeps an empty Unreleased heading (%s)', (_, unreleased) => {
+    const plan = planFor(
+      ['# Changelog', '', ...unreleased, '## [5.0.2] - 2026-12-31', '', '- x', ''],
+      [commit('fix: mend thing')],
+    );
+    expect(plan.changelogOut).toContain(
+      '# Changelog\n\n## [Unreleased]\n\n## [5.0.3] - 2027-01-01\n\n### Fixed\n\n- mend thing\n\n## [5.0.2]',
+    );
+    expect(plan.changelogOut.match(/## \[Unreleased]/g)).toHaveLength(1);
+  });
+
+  it('keeps an empty Unreleased heading with no earlier release', () => {
+    const plan = planFor(['# Changelog', '', '## [Unreleased]', ''], [commit('fix: mend thing')]);
+    expect(plan.changelogOut).toContain('## [Unreleased]\n\n## [5.0.3] - 2027-01-01\n');
+  });
+});
+
+describe('release barrier', () => {
+  const history = [
+    commit('release: @echecs/swiss@3.1.3 (#44)'),
+    { ...commit('feat!: replace PairOptions (#77)'), sha: 'bumped' },
+    commit('fix: pending'),
+  ];
+
+  it('takes a newer commit that changes the version over a release: commit', () => {
+    expect(findReleaseBarrier(history, ({ sha }) => sha === 'bumped')).toEqual({ index: 1 });
+  });
+
+  it('falls back to the newest release: commit', () => {
+    expect(findReleaseBarrier(history)).toEqual({ index: 0 });
+    expect(findReleaseBarrier([commit('fix: x')])).toBeNull();
+  });
+
+  it('parses the version of a release subject', () => {
+    expect(releaseVersionOf('release: @echecs/pgn@5.0.2 (#835)')).toBe('5.0.2');
+    expect(releaseVersionOf('fix: x')).toBeNull();
+  });
+});
+
+describe('incomplete release reporting', () => {
+  const noticeFor = (run) => incompleteNotice('5.0.2', releaseRunOutcome(run));
+
+  it.each(['queued', 'in_progress', 'waiting'])('%s run → still publishing', (status) => {
+    const notice = noticeFor({ id: 1, status });
+    expect(notice).toContain('still publishing');
+    expect(notice).not.toContain('never published');
+  });
+
+  it.each([
+    ['no run', undefined],
+    ['a failed run', { conclusion: 'failure', id: 1, status: 'completed' }],
+  ])('%s → never published', (_, run) => {
+    expect(noticeFor(run)).toContain('never published');
+  });
+
+  it('a successful run is not reported as never published', () => {
+    expect(noticeFor({ conclusion: 'success', id: 1, status: 'completed' })).not.toContain(
+      'never published',
+    );
+  });
+
+  it('an unknown outcome claims neither', () => {
+    const notice = incompleteNotice('5.0.2', { pending: false, published: null });
+    expect(notice).not.toMatch(/never published|still publishing/);
   });
 });

@@ -86,17 +86,28 @@ export const nextVersion = (base, level) => {
 };
 
 /**
+ * The version a `release:` subject names.
+ *
+ * @param {string} subject Commit subject or PR title.
+ * @returns {string | null} Version, or null for any other subject.
+ */
+export const releaseVersionOf = (subject) => RELEASE_PATTERN.exec(subject)?.[1] ?? null;
+
+/**
  * Find the newest release commit — the barrier separating the previous
- * release from pending work. `index` is the commit's position in the given
- * (oldest → newest) array.
+ * release from pending work: a `release:` subject, or any commit that changed
+ * the package version (releases have also shipped as `feat!:` or `chore:`).
+ * `index` is the commit's position in the given (oldest → newest) array.
  *
  * @param {Commit[]} commits Commits, oldest first.
- * @returns {{ version: string, index: number } | null} Version and index, or null.
+ * @param {(commit: Commit) => boolean} [changesVersion] Whether the commit
+ *   changed the `version` field of package.json.
+ * @returns {{ index: number } | null} Index, or null.
  */
-export const findReleaseBarrier = (commits) => {
+export const findReleaseBarrier = (commits, changesVersion = () => false) => {
   for (let index = commits.length - 1; index >= 0; index -= 1) {
-    const match = RELEASE_PATTERN.exec(commits[index].subject);
-    if (match) return { index, version: match[1] };
+    const commit = commits[index];
+    if (releaseVersionOf(commit.subject) !== null || changesVersion(commit)) return { index };
   }
   return null;
 };
@@ -106,6 +117,16 @@ const UNRELEASED_HEADING_PATTERN = /^## \[unreleased\]\s*$/i;
 
 /** Keep a Changelog link-reference definition, e.g. `[5.0.2]: https://…`. */
 const LINK_REF_PATTERN = /^\[([^\]]+)]:\s*(\S+)\s*$/;
+
+/** The two lines of a definition prettier wrapped: label, then indented URL. */
+const LINK_LABEL_PATTERN = /^\[([^\]]+)]:\s*$/;
+const LINK_URL_PATTERN = /^\s+\S+\s*$/;
+
+/** Inline code spans (captured, so `split` keeps them). */
+const CODE_SPAN_PATTERN = /(`+[^`]*`+)/;
+
+/** A `__x__` token, which prettier would rewrite to `**x**`. */
+const DUNDER_PATTERN = /(?<![A-Za-z0-9])__[^\s_](?:\S*?[^\s_])?__(?![A-Za-z0-9])/;
 
 /** Trailing pull-request reference on a commit subject, e.g. ` (#834)`. */
 const PR_SUFFIX_PATTERN = /\s*\(#\d+\)\s*$/;
@@ -228,6 +249,57 @@ const contentEndAfter = (lines, headingAt) => {
 };
 
 /**
+ * Wrap every word containing a `__x__` token in backticks, leaving existing
+ * code spans and surrounding punctuation alone, so prettier cannot turn it
+ * into bold.
+ *
+ * @param {string} text Commit subject text.
+ * @returns {string} Markdown-safe text.
+ */
+const codeDunders = (text) =>
+  text
+    .split(CODE_SPAN_PATTERN)
+    .map((part, index) =>
+      index % 2 === 1
+        ? part
+        : part.replace(/\S+/g, (word) => {
+            if (!DUNDER_PATTERN.test(word)) return word;
+            let [, lead, core, trail] = /^([("'[{]*)(.*?)([.,:;!?"'\]}]*)$/.exec(word);
+            if (lead.startsWith('(') && core.endsWith(')')) {
+              core = core.slice(0, -1);
+              trail = `)${trail}`;
+            }
+            return `${lead}\`${core}\`${trail}`;
+          }),
+    )
+    .join('');
+
+/**
+ * Split the trailing link-reference footer off the changelog lines. A
+ * definition prettier wrapped onto two lines stays one entry.
+ *
+ * @param {string[]} lines Changelog lines.
+ * @returns {{ footerStart: number, refs: { label: string, text: string }[] }}
+ *   Where the footer begins, and its definitions in order.
+ */
+const splitFooter = (lines) => {
+  let footerStart = lines.length;
+  const refs = [];
+  while (footerStart > 0) {
+    let size = 1;
+    let label = LINK_REF_PATTERN.exec(lines[footerStart - 1])?.[1];
+    if (label === undefined && LINK_URL_PATTERN.test(lines[footerStart - 1])) {
+      size = 2;
+      label = LINK_LABEL_PATTERN.exec(lines[footerStart - 2] ?? '')?.[1];
+    }
+    if (label === undefined) break;
+    refs.unshift({ label, text: lines.slice(footerStart - size, footerStart).join('\n') });
+    footerStart -= size;
+  }
+  return { footerStart, refs };
+};
+
+/**
  * Changelog entry text for a classified commit: the subject minus its
  * `type(scope)!: ` prefix. Breaking commits gain the org's `**BREAKING:**`
  * prefix; they always land in the `### Changed` section.
@@ -238,7 +310,7 @@ const contentEndAfter = (lines, headingAt) => {
  * @returns {string} Entry text, without the leading `- ` bullet.
  */
 const entryTextFor = (commit, level, match) => {
-  const text = commit.subject.slice(match[0].length).trim();
+  const text = codeDunders(commit.subject.slice(match[0].length).trim());
   return level === 'major' ? `**BREAKING:** ${text}` : text;
 };
 
@@ -313,24 +385,25 @@ export const planRelease = ({ baseVersion, changelog, commits, date, repo }) => 
   const hadTrailingNewline = changelog.endsWith('\n');
   const lines = (hadTrailingNewline ? changelog.slice(0, -1) : changelog).split('\n');
 
-  let footerStart = lines.length;
-  while (footerStart > 0 && LINK_REF_PATTERN.test(lines[footerStart - 1])) footerStart -= 1;
-  const footerRefs = lines
-    .slice(footerStart)
-    .map((line) => ({ line, ref: LINK_REF_PATTERN.exec(line) }));
+  const { footerStart, refs } = splitFooter(lines);
+  const nextHeading = (from) => {
+    const at = lines.findIndex((line, index) => index >= from && line.startsWith('## '));
+    return at === -1 || at > footerStart ? footerStart : at;
+  };
 
-  const headingIndex = lines.findIndex((line) => line.startsWith('## '));
-  const isUnreleased = headingIndex !== -1 && UNRELEASED_HEADING_PATTERN.test(lines[headingIndex]);
-
-  let sectionEnd = footerStart;
+  let headingIndex = lines.findIndex((line) => line.startsWith('## '));
+  let isUnreleased = headingIndex !== -1 && UNRELEASED_HEADING_PATTERN.test(lines[headingIndex]);
+  // An empty Unreleased section has nothing to consume: it stays, and the new
+  // release goes below it.
   if (isUnreleased) {
-    for (let index = headingIndex + 1; index < footerStart; index += 1) {
-      if (lines[index].startsWith('## ')) {
-        sectionEnd = index;
-        break;
-      }
+    const end = nextHeading(headingIndex + 1);
+    if (lines.slice(headingIndex + 1, end).every((line) => line.trim() === '')) {
+      headingIndex = end;
+      isUnreleased = false;
     }
   }
+
+  const sectionEnd = isUnreleased ? nextHeading(headingIndex + 1) : footerStart;
 
   // Generated entries nobody hand-wrote yet, grouped by section.
   const blocks = isUnreleased ? coverageBlocks(lines.slice(headingIndex + 1, sectionEnd)) : [];
@@ -394,13 +467,14 @@ export const planRelease = ({ baseVersion, changelog, commits, date, repo }) => 
   }
   const section = sectionLines.join('\n');
 
-  const insertAt = headingIndex === -1 ? footerStart : headingIndex;
+  const hasHeading = headingIndex !== -1 && headingIndex < footerStart;
+  const insertAt = hasHeading ? headingIndex : footerStart;
   const block = [`## [${version}] - ${date}`, '', ...section.split('\n'), ''];
   const head = lines.slice(0, insertAt);
   if (head.length > 0 && head[head.length - 1] !== '') block.unshift('');
   // The Unreleased section is consumed (replaced by the new section); without
   // one, the old content from the first heading onward is kept verbatim.
-  const tailStart = headingIndex === -1 ? insertAt : isUnreleased ? sectionEnd : headingIndex;
+  const tailStart = isUnreleased ? sectionEnd : insertAt;
   const body = [...head, ...block, ...lines.slice(tailStart, footerStart)];
   if (body.length > 0 && body[body.length - 1] !== '') body.push('');
 
@@ -408,7 +482,7 @@ export const planRelease = ({ baseVersion, changelog, commits, date, repo }) => 
   const footer = [
     `[unreleased]: ${comparePrefix}v${version}...HEAD`,
     `[${version}]: ${comparePrefix}v${baseVersion}...v${version}`,
-    ...footerRefs.filter(({ ref }) => ref[1].toLowerCase() !== 'unreleased').map(({ line }) => line),
+    ...refs.filter(({ label }) => label.toLowerCase() !== 'unreleased').map(({ text }) => text),
   ];
 
   return {
@@ -449,6 +523,58 @@ const djb2Hex = (text) => {
 export const contentKeyOf = (plan) => `${plan.version}:${djb2Hex(plan.section)}`;
 
 /**
+ * What a 🚀 Release workflow run says about a release: `published` is true on
+ * success, false on a failed conclusion or no run at all, and null while the
+ * run is `pending`.
+ *
+ * @param {{ conclusion?: string, id: number, status: string } | undefined} run
+ *   Newest run for the release commit.
+ * @returns {{ published: boolean | null, pending: boolean, detail: string }}
+ *   Outcome.
+ */
+export const releaseRunOutcome = (run) => {
+  if (run === undefined) {
+    return {
+      detail: 'no 🚀 Release run found for the release commit',
+      pending: false,
+      published: false,
+    };
+  }
+  if (run.status !== 'completed') {
+    return { detail: `🚀 Release run ${run.id} is ${run.status}`, pending: true, published: null };
+  }
+  if (run.conclusion === 'success') {
+    return { detail: `🚀 Release run ${run.id} succeeded`, pending: false, published: true };
+  }
+  return {
+    detail: `🚀 Release run ${run.id} concluded ${run.conclusion}`,
+    pending: false,
+    published: false,
+  };
+};
+
+/**
+ * The line reporting a release that is merged but not tagged.
+ *
+ * @param {string} version Merged version.
+ * @param {{ published: boolean | null, pending: boolean }} outcome Outcome of
+ *   its publish run.
+ * @returns {string} Notice.
+ */
+export const incompleteNotice = (version, { pending, published }) => {
+  if (pending) {
+    return `release ${version} is still publishing — nothing is proposed until it finishes.`;
+  }
+  if (published === false) {
+    return `⚠️ release ${version} was merged but never published — re-run the 🚀 Release workflow.`;
+  }
+  if (published === true) {
+    return `release ${version} was published but its v${version} tag is not visible to this run.`;
+  }
+  return `⚠️ release ${version} has no v${version} tag and its publish state could not be checked.`;
+};
+
+/**
  * An open release pull request the orchestrator tracks.
  *
  * @typedef {object} OpenPR
@@ -463,8 +589,8 @@ export const contentKeyOf = (plan) => `${plan.version}:${djb2Hex(plan.section)}`
  * Everything the decision needs about the repository and its open PR.
  *
  * @typedef {object} State
- * @property {string | null} baseVersion Version of the previous release (the
- *   release-barrier commit), or null when the repo has never released.
+ * @property {string | null} baseVersion Version in package.json on the base
+ *   branch, or null when the repo has never released.
  * @property {string} changelog Current CHANGELOG.md text.
  * @property {Commit[]} commits Post-barrier commits, oldest → newest.
  * @property {string} date Release date, e.g. `'2027-01-01'`.

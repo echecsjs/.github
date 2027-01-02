@@ -2,8 +2,9 @@
  * Release PR bot orchestrator: glues the pure decision core
  * (`release-core.mjs`) to git and the GitHub REST API (`gh api`). It runs
  * inside GitHub Actions on the caller repository's checkout (env `GH_TOKEN`,
- * cwd = the package repository, full clone with tags) and has zero runtime
- * dependencies.
+ * cwd = the package repository, full clone with tags). It has no installed
+ * dependencies; the generated CHANGELOG.md is formatted with a pinned prettier
+ * fetched by `npx`.
  *
  * Every run prints one decision line to stdout before any side effect, exits
  * 0 on every decided action, and exits non-zero only when a git or `gh api`
@@ -13,9 +14,15 @@
  * Usage: node scripts/release-pr.mjs [--dry-run] [--probe] [--probe-hold]
  */
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
 
-import { decideAction, findReleaseBarrier, parseLog } from './release-core.mjs';
+import { formatChangelog } from './changelog-format.mjs';
+import {
+  decideAction,
+  incompleteNotice,
+  releaseRunOutcome,
+  releaseVersionOf,
+} from './release-core.mjs';
+import { readRepoState } from './repo-state.mjs';
 
 /** Branch the bot reads history from and release PRs target. */
 const BASE_BRANCH = 'main';
@@ -132,21 +139,6 @@ const api = (path, { body, method = 'GET', paginate = false } = {}) => {
 };
 
 /**
- * Read a text file from the cwd, or null when it does not exist.
- *
- * @param {string} path File path.
- * @returns {string | null} Contents, or null.
- */
-const readOptional = (path) => {
-  try {
-    return readFileSync(path, 'utf8');
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  }
-};
-
-/**
  * The repository as `owner/name`: `GITHUB_REPOSITORY` in Actions, else parsed
  * from the `origin` remote URL.
  *
@@ -163,22 +155,6 @@ const resolveRepo = () => {
 };
 
 /**
- * Versions of the `vX.Y.Z` tags in the checkout, newest first.
- *
- * @returns {string[]} Versions.
- */
-const listTagVersions = () =>
-  git('tag', '--list', 'v*')
-    .split('\n')
-    .map((tag) => /^v(\d+\.\d+\.\d+)$/.exec(tag.trim())?.[1])
-    .filter((version) => version !== undefined)
-    .sort((a, b) => {
-      const [aMajor, aMinor, aPatch] = a.split('.').map(Number);
-      const [bMajor, bMinor, bPatch] = b.split('.').map(Number);
-      return bMajor - aMajor || bMinor - aMinor || bPatch - aPatch;
-    });
-
-/**
  * The version an open pull request proposes: parsed from its `release/x.y.z`
  * head branch, else from its `release: @scope@x.y.z` title (the release-commit
  * subject shape), else the empty string.
@@ -189,8 +165,7 @@ const listTagVersions = () =>
 const versionOf = (pull) => {
   const fromBranch = /^release\/(\d+\.\d+\.\d+)$/.exec(pull.head.ref);
   if (fromBranch !== null) return fromBranch[1];
-  const fromTitle = findReleaseBarrier([{ body: '', sha: '', subject: pull.title }]);
-  return fromTitle === null ? '' : fromTitle.version;
+  return releaseVersionOf(pull.title) ?? '';
 };
 
 /**
@@ -266,47 +241,22 @@ const findOpenPR = (repo) => {
 };
 
 /**
- * Gather everything `decideAction` needs. The barrier is the newest release
- * commit; without one the base version falls back to the newest `v*` tag.
- * A repository with neither is unreleased: since the decision is then
- * `unreleased` whatever else is true, the file reads and the API round-trip
- * are skipped (a repository that fresh may not even have a CHANGELOG.md).
+ * Gather everything `decideAction` needs: the git facts of `origin/main` and
+ * the open release PR. An unreleased repository skips the API round-trip,
+ * since the decision is `unreleased` whatever else is true.
  *
- * @returns {object} State plus `baseSha`, `manifest` (raw package.json) and
- *   `packageName`/`packageVersion` for the orchestrator's own use.
+ * @returns {object} State, as `readRepoState` returns it plus `date`,
+ *   `openPR` and `repo`.
  */
 const gatherState = () => {
   const repo = resolveRepo();
-  const history = parseLog(git('log', '--format=%H%x09%s%x1f%b%x1e', `origin/${BASE_BRANCH}`));
-  const barrier = findReleaseBarrier(history);
-  const tags = listTagVersions();
   const state = {
-    baseSha: barrier === null ? null : history[barrier.index].sha,
-    baseVersion: barrier === null ? (tags[0] ?? null) : barrier.version,
-    changelog: '',
-    commits: barrier === null ? history : history.slice(barrier.index + 1),
+    ...readRepoState({ ref: `origin/${BASE_BRANCH}` }),
     date: new Date().toISOString().slice(0, 10),
-    latestTagVersion: tags[0] ?? null,
-    manifest: null,
     openPR: null,
-    packageName: null,
-    packageVersion: null,
     repo,
   };
-  if (state.baseVersion === null) return state;
-  state.manifest = readOptional('package.json');
-  if (state.manifest !== null) {
-    let manifest;
-    try {
-      manifest = JSON.parse(state.manifest);
-    } catch (error) {
-      throw new Error(`package.json is not valid JSON: ${error.message}`, { cause: error });
-    }
-    state.packageName = typeof manifest.name === 'string' ? manifest.name : null;
-    state.packageVersion = typeof manifest.version === 'string' ? manifest.version : null;
-  }
-  state.changelog = readOptional('CHANGELOG.md') ?? '';
-  state.openPR = findOpenPR(repo);
+  if (state.baseVersion !== null) state.openPR = findOpenPR(repo);
   return state;
 };
 
@@ -338,7 +288,7 @@ const withVersion = (text, version) => {
  * @returns {{ content: string, path: string }[]} Files.
  */
 const releaseFiles = (state, plan) => {
-  const files = [{ content: plan.changelogOut, path: 'CHANGELOG.md' }];
+  const files = [{ content: formatChangelog(plan.changelogOut), path: 'CHANGELOG.md' }];
   if (state.manifest !== null) {
     files.push({ content: withVersion(state.manifest, plan.version), path: 'package.json' });
   }
@@ -647,47 +597,29 @@ const runProbe = (repo, { dryRun, probeHold }) => {
 };
 
 /**
- * The loud warning of an incomplete release.
- *
- * @param {string} version Version that was merged but never published.
- * @returns {string} Warning sentence.
- */
-const incompleteWarning = (version) =>
-  `⚠️ release ${version} was merged but never published — re-run the 🚀 Release workflow.`;
-
-/**
- * Outcome of the 🚀 Release workflow run for a release commit: `published` is
- * true on success, false on a failed conclusion or no run at all, and null
- * while a run is pending. A query failure (e.g. a token without `actions`
- * read) degrades to null — the enrichment must never fail a healthy run.
+ * Outcome of the 🚀 Release workflow run for a release commit. A query failure
+ * (e.g. a token without `actions` read) degrades to unknown — the enrichment
+ * must never fail a healthy run.
  *
  * @param {string} repo Repository slug.
  * @param {string} sha Release commit SHA.
- * @returns {{ published: boolean | null, detail: string }} Outcome.
+ * @returns {{ published: boolean | null, pending: boolean, detail: string }}
+ *   Outcome.
  */
 const publishOutcome = (repo, sha) => {
-  let runs;
   try {
-    runs = api(
-      `repos/${repo}/actions/workflows/${PUBLISH_WORKFLOW_FILE}/runs?head_sha=${sha}&per_page=5`,
-    ).workflow_runs;
+    return releaseRunOutcome(
+      api(
+        `repos/${repo}/actions/workflows/${PUBLISH_WORKFLOW_FILE}/runs?head_sha=${sha}&per_page=5`,
+      ).workflow_runs[0],
+    );
   } catch (error) {
     return {
       detail: `could not query the 🚀 Release workflow (${error.message})`,
+      pending: false,
       published: null,
     };
   }
-  const run = runs[0];
-  if (run === undefined) {
-    return { detail: 'no 🚀 Release run found for the release commit', published: false };
-  }
-  if (run.status !== 'completed') {
-    return { detail: `🚀 Release run ${run.id} is ${run.status}`, published: null };
-  }
-  if (run.conclusion === 'success') {
-    return { detail: `🚀 Release run ${run.id} succeeded`, published: true };
-  }
-  return { detail: `🚀 Release run ${run.id} concluded ${run.conclusion}`, published: false };
 };
 
 /**
@@ -700,7 +632,6 @@ const describeState = (state) =>
   [
     `base ${state.baseVersion ?? 'none'}`,
     `tag ${state.latestTagVersion === null ? 'none' : `v${state.latestTagVersion}`}`,
-    `package.json ${state.packageVersion ?? 'n/a'}`,
     `${state.commits.length} commit(s) since base`,
     state.openPR === null ? 'no open PR' : `open PR #${state.openPR.number}`,
   ].join(', ');
@@ -874,8 +805,8 @@ const describeAction = (action, state) => {
   switch (action.type) {
     case 'noop': {
       const outcome = laggingPublish(state);
-      if (outcome?.published === false) {
-        return `noop — ${incompleteWarning(state.baseVersion)} (${outcome.detail})`;
+      if (outcome?.published === false || outcome?.pending) {
+        return `noop — ${incompleteNotice(state.baseVersion, outcome)} (${outcome.detail})`;
       }
       if (outcome?.published === null) {
         return `noop — nothing to do (${outcome.detail}; ${facts})`;
@@ -884,8 +815,10 @@ const describeAction = (action, state) => {
     }
     case 'unreleased':
       return `unreleased — no release commit or v* tag on origin/${BASE_BRANCH}; nothing to maintain (the Initial Release Protocol stays manual)`;
-    case 'incomplete':
-      return `${action.type} — ${incompleteWarning(action.version)} (${facts})`;
+    case 'incomplete': {
+      const outcome = publishOutcome(state.repo, state.baseSha);
+      return `${action.type} — ${incompleteNotice(action.version, outcome)} (${outcome.detail}; ${facts})`;
+    }
     case 'open':
       return `${action.type} — ${releaseSubject(state, action.plan.version)} (${action.plan.level}; ${facts})`;
     case 'update':
@@ -896,7 +829,7 @@ const describeAction = (action, state) => {
       const outcome = laggingPublish(state);
       const warning =
         outcome?.published === false
-          ? `${incompleteWarning(state.baseVersion)} (${outcome.detail}) `
+          ? `${incompleteNotice(state.baseVersion, outcome)} (${outcome.detail}) `
           : '';
       return `${action.type} — ${warning}PR #${action.number}: ${action.reason} (${facts})`;
     }
