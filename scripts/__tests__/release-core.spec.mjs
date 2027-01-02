@@ -45,6 +45,20 @@ describe('classifyCommit', () => {
     ).toBe('major');
   });
 
+  it("body 'BREAKING-CHANGE: …' → 'major'", () => {
+    expect(classifyCommit(commit('fix: rework', 'BREAKING-CHANGE: new shape'))).toBe('major');
+  });
+
+  it("'fix!:' → 'major'", () => {
+    expect(classifyCommit(commit('fix!: reject empty input'))).toBe('major');
+  });
+
+  it("non-feat subject with a breaking body → 'major'", () => {
+    expect(classifyCommit(commit('chore: drop Node 20', 'BREAKING CHANGE: Node 22 only'))).toBe(
+      'major',
+    );
+  });
+
   it("'perf: …' → 'patch'", () => {
     expect(classifyCommit(commit('perf: memoize pairing table'))).toBe('patch');
   });
@@ -90,6 +104,18 @@ describe('nextVersion', () => {
   it("('0.2.1','minor') → '0.3.0'", () => {
     expect(nextVersion('0.2.1', 'minor')).toBe('0.3.0');
   });
+
+  it('throws RangeError on an unknown level', () => {
+    expect(() => nextVersion('5.0.2', 'huge')).toThrow(RangeError);
+    expect(() => nextVersion('5.0.2')).toThrow(RangeError);
+  });
+
+  it.each(['5.0', '5.0.2.1', 'v5.0.2', '5.0.2-beta.1', '5.x.2', ''])(
+    'throws RangeError on base %j',
+    (base) => {
+      expect(() => nextVersion(base, 'patch')).toThrow(RangeError);
+    },
+  );
 });
 
 describe('parseLog', () => {
@@ -106,6 +132,16 @@ describe('parseLog', () => {
       { body: '', sha: sha('c'), subject: 'chore: oldest' },
       { body: 'Detailed explanation\nspanning two lines.', sha: sha('b'), subject: 'fix: middle' },
       { body: '', sha: sha('a'), subject: 'feat: newest' },
+    ]);
+  });
+
+  it('returns no commits for empty output', () => {
+    expect(parseLog('')).toEqual([]);
+  });
+
+  it('strips the newline git leaves at the end of a body', () => {
+    expect(parseLog(`${sha('a')}\tfix: x\x1fBody line.\n\x1e\n`)).toEqual([
+      { body: 'Body line.', sha: sha('a'), subject: 'fix: x' },
     ]);
   });
 });
@@ -538,6 +574,132 @@ describe('planRelease', () => {
   });
 });
 
+/** `planRelease` at 5.0.2 over the given changelog lines and commits. */
+const planFor = (lines, commits) =>
+  planRelease({
+    baseVersion: '5.0.2',
+    changelog: lines.join('\n'),
+    commits,
+    date: '2027-01-01',
+    repo: 'echecsjs/pgn',
+  });
+
+describe('planRelease sections', () => {
+  it.each([
+    ['feat: add thing', 'Added', '- add thing'],
+    ['fix: mend thing', 'Fixed', '- mend thing'],
+    ['perf: speed thing', 'Performance', '- speed thing'],
+    ['refactor: move thing', 'Changed', '- move thing'],
+    ['feat!: break thing', 'Changed', '- **BREAKING:** break thing'],
+    ['chore!: break chore', 'Changed', '- **BREAKING:** break chore'],
+  ])('%j → ### %s', (subject, name, entry) => {
+    expect(planFor(['# Changelog', ''], [commit(subject)]).section).toBe(
+      `### ${name}\n\n${entry}`,
+    );
+  });
+
+  it('orders multiple sections Added, Changed, Performance, Fixed', () => {
+    const plan = planFor(
+      ['# Changelog', ''],
+      [commit('fix: f'), commit('perf: p'), commit('refactor: c'), commit('feat: a')],
+    );
+    expect(plan.section).toBe(
+      [
+        '### Added',
+        '',
+        '- a',
+        '',
+        '### Changed',
+        '',
+        '- c',
+        '',
+        '### Performance',
+        '',
+        '- p',
+        '',
+        '### Fixed',
+        '',
+        '- f',
+      ].join('\n'),
+    );
+  });
+
+  it('trims the entry text after the type prefix', () => {
+    const plan = planFor(['# Changelog', ''], [commit('fix:   spaced out  ')]);
+    expect(plan.section).toBe('### Fixed\n\n- spaced out');
+  });
+
+  it('keeps exactly one trailing newline when the changelog ends in one', () => {
+    const plan = planFor(
+      ['# Changelog', '', '## [5.0.2] - 2026-12-31', ''],
+      [commit('fix: mend thing')],
+    );
+    expect(plan.changelogOut.endsWith('...v5.0.3\n')).toBe(true);
+    expect(plan.changelogOut.endsWith('\n\n')).toBe(false);
+  });
+
+  it('matches footer link refs case-insensitively', () => {
+    const plan = planFor(
+      [
+        '# Changelog',
+        '',
+        '## [5.0.2] - 2026-12-31',
+        '',
+        '[Unreleased]: https://github.com/echecsjs/pgn/compare/v5.0.2...HEAD',
+      ],
+      [commit('fix: mend thing')],
+    );
+    expect(plan.changelogOut.match(/^\[unreleased]:.*$/gim)).toEqual([
+      '[unreleased]: https://github.com/echecsjs/pgn/compare/v5.0.3...HEAD',
+    ]);
+  });
+
+  it('appends a new subsection when Unreleased has no matching one', () => {
+    const plan = planFor(
+      ['## [Unreleased]', '', '### Added', '', '- hand-written addition'],
+      [commit('fix: mend thing')],
+    );
+    expect(plan.section).toBe(
+      '### Added\n\n- hand-written addition\n\n### Fixed\n\n- mend thing',
+    );
+  });
+
+  it('adds new Unreleased subsections in section order', () => {
+    const plan = planFor(
+      ['## [Unreleased]', '', 'Some prose.'],
+      [commit('fix: f'), commit('perf: p'), commit('feat: a')],
+    );
+    expect(plan.section).toBe(
+      'Some prose.\n\n### Added\n\n- a\n\n### Performance\n\n- p\n\n### Fixed\n\n- f',
+    );
+  });
+
+  it.each([
+    ['at the end of the body', ['### Fixed'], '### Fixed\n\n- mend thing'],
+    [
+      'before a spaced heading',
+      ['### Fixed', '', '### Added', '', '- a'],
+      '### Fixed\n\n- mend thing\n\n### Added\n\n- a',
+    ],
+    [
+      'before an adjacent heading',
+      ['### Fixed', '### Added', '', '- a'],
+      '### Fixed\n\n- mend thing\n\n### Added\n\n- a',
+    ],
+  ])('spaces an entry under an empty heading %s', (_, body, section) => {
+    const plan = planFor(['## [Unreleased]', '', ...body], [commit('fix: mend thing')]);
+    expect(plan.section).toBe(section);
+  });
+
+  it('treats a subject that only matches across a wrapped line as covered', () => {
+    const plan = planFor(
+      ['## [Unreleased]', '', '### Fixed', '', '- recognize clock', '  annotations in comments'],
+      [commit('fix: recognize clock annotations in comments')],
+    );
+    expect(plan.section).toBe('### Fixed\n\n- recognize clock\n  annotations in comments');
+  });
+});
+
 /** Real-shaped CHANGELOG.md for the decideAction fixtures (pgn at 5.0.2). */
 const CHANGELOG = [
   '# Changelog',
@@ -615,6 +777,23 @@ describe('decideAction', () => {
     // publish) and new fixes are pending: retry 5.0.2, never guess a PR.
     const input = state({ latestTagVersion: '5.0.1' });
     expect(decideAction(input)).toEqual({ type: 'incomplete', version: '5.0.2' });
+  });
+
+  it('tag mismatch with an open bot-owned PR → incomplete', () => {
+    const input = state({
+      latestTagVersion: '5.0.1',
+      openPR: { botOwned: true, contentKey: '5.0.3:older', number: 835, version: '5.0.3' },
+    });
+    expect(decideAction(input)).toEqual({ type: 'incomplete', version: '5.0.2' });
+  });
+
+  it('human-owned PR proposing a different version → defer', () => {
+    const input = state({ openPR: { ...humanPR, version: '6.0.0' } });
+    expect(decideAction(input)).toEqual({
+      newCommits: [commit('fix: pending fix')],
+      number: 835,
+      type: 'defer',
+    });
   });
 
   it('no open PR, plan exists → open with contentKeyOf(plan)', () => {

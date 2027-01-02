@@ -12,13 +12,19 @@ const SUBJECT_PATTERN =
   /^(feat|fix|perf|refactor|docs|chore|test|ci|build|style|revert)(?:\([^)]*\))?(\!)?:\s/;
 
 /** Conventional-commit breaking-change footer, at the start of any body line. */
-const BREAKING_PATTERN = /^BREAKING CHANGE:/m;
+const BREAKING_PATTERN = /^BREAKING[ -]CHANGE:/m;
 
 /** Subject of a bot-created release commit, e.g. `release: @echecs/pgn@5.0.2 (#835)`. */
 const RELEASE_PATTERN = /^release: @[^@]+@(\d+\.\d+\.\d+)(?:\s+\(#\d+\))?$/;
 
 /** Types that map to a patch-level release; all other types release nothing. */
 const PATCH_TYPES = new Set(['fix', 'perf', 'refactor']);
+
+/** Release levels `nextVersion` accepts. */
+const LEVELS = new Set(['major', 'minor', 'patch']);
+
+/** A plain `x.y.z` version. */
+const VERSION_PATTERN = /^\d+\.\d+\.\d+$/;
 
 /**
  * Parse `git log --format='%H%x09%s%x1f%b%x1e'` output into commits. Git
@@ -36,19 +42,18 @@ export const parseLog = (text) =>
     .reverse()
     .map((record) => {
       const unitAt = record.indexOf('\x1f');
-      const head = unitAt === -1 ? record : record.slice(0, unitAt);
-      const body = unitAt === -1 ? '' : record.slice(unitAt + 1);
+      const head = record.slice(0, unitAt);
       const tabAt = head.indexOf('\t');
       return {
-        body,
-        sha: tabAt === -1 ? head : head.slice(0, tabAt),
-        subject: tabAt === -1 ? '' : head.slice(tabAt + 1),
+        body: record.slice(unitAt + 1),
+        sha: head.slice(0, tabAt),
+        subject: head.slice(tabAt + 1),
       };
     });
 
 /**
  * Classify a commit's release impact per conventional commits: `feat!` or a
- * `BREAKING CHANGE:` body → major, `feat` → minor, `fix`/`perf`/`refactor` →
+ * `BREAKING CHANGE:`/`BREAKING-CHANGE:` body → major, `feat` → minor, `fix`/`perf`/`refactor` →
  * patch, every other type → no release.
  *
  * @param {Commit} commit Commit to classify.
@@ -69,8 +74,11 @@ export const classifyCommit = (commit) => {
  * @param {string} base Current version, e.g. `'5.0.2'`.
  * @param {'major' | 'minor' | 'patch'} level Level to bump.
  * @returns {string} The bumped version.
+ * @throws {RangeError} On an unknown level or a base that is not `x.y.z`.
  */
 export const nextVersion = (base, level) => {
+  if (!VERSION_PATTERN.test(base)) throw new RangeError(`invalid base version: '${base}'`);
+  if (!LEVELS.has(level)) throw new RangeError(`invalid release level: '${level}'`);
   const [major, minor, patch] = base.split('.').map((part) => Number.parseInt(part, 10));
   if (level === 'major') return `${major + 1}.0.0`;
   if (level === 'minor') return `${major}.${minor + 1}.0`;
@@ -230,7 +238,7 @@ const contentEndAfter = (lines, headingAt) => {
  * @returns {string} Entry text, without the leading `- ` bullet.
  */
 const entryTextFor = (commit, level, match) => {
-  const text = commit.subject.slice(match[0].length);
+  const text = commit.subject.slice(match[0].length).trim();
   return level === 'major' ? `**BREAKING:** ${text}` : text;
 };
 
@@ -245,9 +253,10 @@ const entryTextFor = (commit, level, match) => {
  * @property {'major' | 'minor' | 'patch'} level Highest triggered release level.
  * @property {string} section Section text under the `## [x.y.z]` heading.
  * @property {{ kind: 'unreleased' | 'generated', text: string }[]} entries
- *   Section entries in output order. `unreleased` entries are hand-written
- *   `[Unreleased]` entries consumed verbatim; `generated` entries derive from
- *   commit subjects.
+ *   The section's bulleted entries: first the hand-written `[Unreleased]` ones
+ *   (`unreleased`, consumed verbatim), then those derived from commit subjects
+ *   (`generated`). With an `[Unreleased]` body this is not necessarily the
+ *   order they appear in; `section` is the authority on layout.
  * @property {string} changelogOut Complete new CHANGELOG.md text.
  */
 
@@ -294,7 +303,8 @@ export const planRelease = ({ baseVersion, changelog, commits, date, repo }) => 
 
   const generated = new Map();
   for (const entry of parsed) {
-    const sectionName = entry.level === 'major' ? 'Changed' : TYPE_TO_SECTION[entry.match[1]];
+    const sectionName =
+      entry.level === 'major' ? 'Changed' : (TYPE_TO_SECTION[entry.match[1]] ?? 'Changed');
     const texts = generated.get(sectionName) ?? [];
     texts.push(entryTextFor(entry.commit, entry.level, entry.match));
     generated.set(sectionName, texts);
@@ -325,8 +335,8 @@ export const planRelease = ({ baseVersion, changelog, commits, date, repo }) => 
   // Generated entries nobody hand-wrote yet, grouped by section.
   const blocks = isUnreleased ? coverageBlocks(lines.slice(headingIndex + 1, sectionEnd)) : [];
   const kept = new Map();
-  for (const [name, texts] of generated) {
-    const uncovered = texts.filter((text) => !isCovered(text, blocks));
+  for (const name of SECTION_ORDER) {
+    const uncovered = (generated.get(name) ?? []).filter((text) => !isCovered(text, blocks));
     if (uncovered.length > 0) kept.set(name, uncovered);
   }
 
@@ -347,7 +357,12 @@ export const planRelease = ({ baseVersion, changelog, commits, date, repo }) => 
         appended.push([`### ${name}`, '', ...entryLines]);
       } else {
         const at = contentEndAfter(bodyCore, headingAt);
-        insertions.set(at, [...(insertions.get(at) ?? []), ...entryLines]);
+        // An empty subsection needs blank lines to set the entries apart.
+        if (at === headingAt + 1) {
+          entryLines.unshift('');
+          if (at < bodyCore.length && bodyCore[at] !== '') entryLines.push('');
+        }
+        insertions.set(at, entryLines);
       }
       generatedEntries.push(...texts.map((text) => ({ kind: 'generated', text })));
     }
@@ -369,10 +384,7 @@ export const planRelease = ({ baseVersion, changelog, commits, date, repo }) => 
     const merged = new Map(
       [...kept].map(([name, texts]) => [name, texts.map((text) => ({ kind: 'generated', text }))]),
     );
-    const orderedNames = [
-      ...SECTION_ORDER.filter((name) => merged.has(name)),
-      ...[...merged.keys()].filter((name) => !SECTION_ORDER.includes(name)),
-    ];
+    const orderedNames = [...merged.keys()];
     sectionLines = [];
     for (const name of orderedNames) {
       if (sectionLines.length > 0) sectionLines.push('');
@@ -396,7 +408,7 @@ export const planRelease = ({ baseVersion, changelog, commits, date, repo }) => 
   const footer = [
     `[unreleased]: ${comparePrefix}v${version}...HEAD`,
     `[${version}]: ${comparePrefix}v${baseVersion}...v${version}`,
-    ...footerRefs.filter(({ ref }) => ref[1] !== 'unreleased').map(({ line }) => line),
+    ...footerRefs.filter(({ ref }) => ref[1].toLowerCase() !== 'unreleased').map(({ line }) => line),
   ];
 
   return {
@@ -427,8 +439,9 @@ const djb2Hex = (text) => {
 /**
  * Stable key identifying a plan's content, embedded in the PR body: the
  * version plus a djb2 hex hash of the changelog section. Same inputs → same
- * key; any section edit or version change → a different key, which is what
- * makes the `update` decision reliable.
+ * key; a version change always changes it and a section edit almost certainly
+ * does (a 32-bit hash can collide), which is what the `update` decision relies
+ * on.
  *
  * @param {Plan} plan Release plan.
  * @returns {string} Content key, e.g. `'5.0.3:9a7e42c7'`.
