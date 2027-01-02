@@ -10,7 +10,7 @@
  * command fails. Release commits are created through the Git Data API with
  * author and committer fields omitted, so GitHub signs them (Verified).
  *
- * Usage: node scripts/release-pr.mjs [--dry-run] [--probe]
+ * Usage: node scripts/release-pr.mjs [--dry-run] [--probe] [--probe-hold]
  */
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -44,23 +44,26 @@ const PROBE_TITLE = 'chore: release-bot mechanism probe';
 /** Closing line of every release PR body. */
 const MERGE_NOTE = 'Merging publishes via the existing 🚀 Release workflow.';
 
-/** Usage text printed by `--help` and on an unknown argument. */
-const USAGE = `Usage: node scripts/release-pr.mjs [--dry-run] [--probe]
+/** Usage text printed by `--help` and on a usage error. */
+const USAGE = `Usage: node scripts/release-pr.mjs [--dry-run] [--probe] [--probe-hold]
 
 Maintains the signed release/x.y.z pull request of the repository checked out
 in the current directory (GitHub Actions: GH_TOKEN, GITHUB_REPOSITORY, full
 clone with tags). Exits 0 on every decided action and non-zero only when a git
 or GitHub API command fails.
 
-  --dry-run   perform the action, print the head commit's verification
-              payload, then close the PR and delete the branch
-  --probe     mechanism probe: one Git Data API commit on probe/api-signing
-              and a PR for it, print its verification payload, then clean up
-  --help      print this text and exit 0
+  --dry-run     perform the action, print the head commit's verification
+                payload, then close the PR and delete the branch
+  --probe       mechanism probe: one Git Data API commit on probe/api-signing
+                and a PR for it, print its verification payload, then clean up
+  --probe-hold  with --probe only (spike): leave the probe PR and branch open
+                so pending runs can be approved; the next unheld probe
+                force-updates them and cleans up
+  --help        print this text and exit 0
 
-Neither flag ever publishes; both always clean up.`;
+Nothing here ever publishes; every mode cleans up, except a held probe.`;
 
-/** An unknown command-line argument. */
+/** A command-line usage error: an unknown argument or a bad flag pairing. */
 class UsageError extends Error {}
 
 /** Print one workflow-summary-friendly line. */
@@ -196,6 +199,17 @@ const versionOf = (pull) => {
 const contentKeyIn = (body) => [...body.matchAll(MARKER_PATTERN)].at(-1)?.[1] ?? '';
 
 /**
+ * The open `release/*` and `probe/*` pull requests.
+ *
+ * @param {string} repo Repository slug.
+ * @returns {object[]} Pull requests as returned by the pulls API.
+ */
+const listOpenPRs = (repo) => {
+  const pulls = api(`repos/${repo}/pulls?state=open&per_page=100`, { paginate: true });
+  return pulls.filter((pull) => /^(release|probe)\//.test(pull.head.ref));
+};
+
+/**
  * The open `release/*` or `probe/*` pull request the bot tracks: the oldest
  * when several are open (a reopen that failed midway leaves two, and closing
  * the older one is always the state machine's next step). `botOwned` is true
@@ -205,8 +219,7 @@ const contentKeyIn = (body) => [...body.matchAll(MARKER_PATTERN)].at(-1)?.[1] ??
  * @returns {object | null} `{ botOwned, contentKey, number, ref, version }`, or null.
  */
 const findOpenPR = (repo) => {
-  const pulls = api(`repos/${repo}/pulls?state=open&per_page=100`, { paginate: true });
-  const tracked = pulls.filter((pull) => /^(release|probe)\//.test(pull.head.ref));
+  const tracked = listOpenPRs(repo);
   if (tracked.length === 0) return null;
   const pull = tracked.reduce((oldest, current) =>
     current.number < oldest.number ? current : oldest,
@@ -464,15 +477,26 @@ const cutRelease = (state, plan) => {
 };
 
 /**
- * Dry-run and probe cleanup: print the head commit's verification payload,
- * then close the PR and delete the branch. Nothing is ever published.
+ * Print a commit's verification payload — the signature-specific signal the
+ * spike asserts on.
+ *
+ * @param {string} repo Repository slug.
+ * @param {string} sha Commit SHA.
+ */
+const printVerification = (repo, sha) => {
+  const verification = api(`repos/${repo}/commits/${sha}`).commit.verification;
+  summary(`head ${sha} verification: ${JSON.stringify(verification)}`);
+};
+
+/**
+ * Dry-run cleanup: print the head commit's verification payload, then close
+ * the PR and delete the branch. Nothing is ever published.
  *
  * @param {string} repo Repository slug.
  * @param {object} pr `{ branch, number, sha }` of the PR to tear down.
  */
 const tearDown = (repo, { branch, number, sha }) => {
-  const verification = api(`repos/${repo}/commits/${sha}`).commit.verification;
-  summary(`head ${sha} verification: ${JSON.stringify(verification)}`);
+  printVerification(repo, sha);
   closePR(repo, number);
   deleteRef(repo, branch);
   summary(`closed PR #${number} and deleted refs/heads/${branch}`);
@@ -480,25 +504,48 @@ const tearDown = (repo, { branch, number, sha }) => {
 
 /**
  * Mechanism probe: one API-created commit writing a scratch file on
- * `probe/api-signing`, a PR for it, its verification payload, then cleanup.
- * Proves the signing route end to end without touching release state.
+ * `probe/api-signing`, moved onto that branch (created, or force-updated when
+ * a previous probe left it behind) with a PR for it — reused when one is
+ * already open. Prints the head commit's verification payload, then cleans
+ * up — unless `hold` is set, in which case the PR and branch stay open so a
+ * human can approve the pending runs; the next unheld probe finds them,
+ * force-updates and cleans up. Proves the signing route end to end without
+ * touching release state.
  *
  * @param {string} repo Repository slug.
+ * @param {boolean} hold Whether to leave the PR and branch open.
  */
-const runProbe = (repo) => {
+const runProbe = (repo, hold) => {
   const body = [
     'Mechanism probe for the release bot: its commit was created through the Git Data API with no author or committer fields, so GitHub signs it (**Verified**).',
     '',
-    'The PR also shows whether CI waits for workflow approval. The probe closes its own PR and deletes its own branch; nothing is published.',
+    'The PR also shows whether CI waits for workflow approval. Nothing is published; the probe PR and its branch are cleaned up automatically.',
     '',
     '<!-- release-bot:probe -->',
   ].join('\n');
+  const held = listOpenPRs(repo).find((pull) => pull.head.ref === PROBE_BRANCH);
   const content = `release-bot probe ${new Date().toISOString()}\n`;
   const sha = createCommit(repo, [{ content, path: PROBE_PATH }], PROBE_SUBJECT);
   upsertRef(repo, PROBE_BRANCH, sha);
-  const number = openPR(repo, { body, head: PROBE_BRANCH, title: PROBE_TITLE });
-  summary(`opened probe PR #${number} from ${PROBE_BRANCH} (head ${sha})`);
-  tearDown(repo, { branch: PROBE_BRANCH, number, sha });
+  // A probe PR left open by `--probe-hold` is reused: GitHub refuses a second
+  // PR for the same branch.
+  const number =
+    held === undefined
+      ? openPR(repo, { body, head: PROBE_BRANCH, title: PROBE_TITLE })
+      : held.number;
+  summary(
+    `${held === undefined ? 'opened' : 'updated'} probe PR #${number} from ${PROBE_BRANCH} (head ${sha})`,
+  );
+  printVerification(repo, sha);
+  if (hold) {
+    summary(
+      `probe held: PR #${number} left open for run approval; next unheld probe will update and clean up`,
+    );
+    return;
+  }
+  closePR(repo, number);
+  deleteRef(repo, PROBE_BRANCH);
+  summary(`closed PR #${number} and deleted refs/heads/${PROBE_BRANCH}`);
 };
 
 /**
@@ -720,15 +767,22 @@ const describeAction = (action, state) => {
  * Parse the command line.
  *
  * @param {string[]} argv Arguments after the script path.
- * @returns {{ dryRun: boolean, help: boolean, probe: boolean }} Flags.
+ * @returns {{ dryRun: boolean, help: boolean, probe: boolean, probeHold: boolean }}
+ *   Flags.
+ * @throws {UsageError} On an unknown argument, or `--probe-hold` without
+ *   `--probe` (`--help` answers any combination first).
  */
 const parseArgs = (argv) => {
-  const flags = { dryRun: false, help: false, probe: false };
+  const flags = { dryRun: false, help: false, probe: false, probeHold: false };
   for (const arg of argv) {
     if (arg === '--dry-run') flags.dryRun = true;
     else if (arg === '--probe') flags.probe = true;
+    else if (arg === '--probe-hold') flags.probeHold = true;
     else if (arg === '--help' || arg === '-h') flags.help = true;
     else throw new UsageError(`unknown argument: ${arg}`);
+  }
+  if (flags.probeHold && !flags.probe && !flags.help) {
+    throw new UsageError('--probe-hold requires --probe');
   }
   return flags;
 };
@@ -747,8 +801,11 @@ const main = (argv) => {
   }
   if (flags.probe) {
     const repo = resolveRepo();
-    summary(`probe — creating one API commit on ${PROBE_BRANCH} in ${repo}, then cleaning up`);
-    runProbe(repo);
+    const outcome = flags.probeHold
+      ? `; held open (--probe-hold): the PR and branch stay for run approval`
+      : ', then cleaning up';
+    summary(`probe — creating one API commit on ${PROBE_BRANCH} in ${repo}${outcome}`);
+    runProbe(repo, flags.probeHold);
     return 0;
   }
   const state = gatherState();
